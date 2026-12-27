@@ -1,6 +1,6 @@
 import type { PipelineProfile, WorkflowSummaryProfile, WorkflowSummaryTemplate } from '../../ipc/workerTypes'
 import type { WorkflowDraft } from '../../workflows/types'
-import { parseHotwordInput } from './referenceHotwords'
+import { mergeReferenceHotwords, parseHotwordInput } from './referenceHotwords'
 
 export interface WorkflowDraftInput {
   baseName: string
@@ -9,6 +9,7 @@ export interface WorkflowDraftInput {
   devicePolicy: 'auto' | 'cpu' | 'cuda'
   recordingBackground: string
   hotwordsText: string
+  defaultHotwords?: readonly string[]
   extraInstruction: string
   profile: WorkflowSummaryProfile
   template: WorkflowSummaryTemplate
@@ -17,7 +18,10 @@ export interface WorkflowDraftInput {
 }
 
 export function buildWorkflowDraft(input: WorkflowDraftInput): WorkflowDraft {
-  const hotwords = parseHotwordInput(input.hotwordsText)
+  const mergedText = input.defaultHotwords?.length
+    ? mergeReferenceHotwords(input.hotwordsText, [...input.defaultHotwords]).text
+    : input.hotwordsText
+  const hotwords = parseHotwordInput(mergedText)
   const authMode = input.profile.auth_mode
   return {
     draft_version: 2,

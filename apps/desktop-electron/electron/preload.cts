@@ -8,6 +8,7 @@ const allowedCommands = new Set([
   'load_models_config', 'save_model_paths', 'load_asr_profiles', 'save_asr_profile', 'delete_asr_profile',
   'load_summary_profiles', 'save_summary_profile', 'delete_summary_profile', 'load_summary_templates',
   'save_summary_template', 'delete_summary_template', 'list_history_items',
+  'load_hotword_settings', 'save_hotword_settings',
   'worker_health_check',
   'extract_reference_hotwords', 'cancel_reference_hotwords',
   'workflow_v2_capabilities', 'workflow_v2_catalogs', 'workflow_v2_prompt_preview', 'workflow_v2_submit', 'workflow_v2_resummarize', 'workflow_v2_list', 'workflow_v2_get',

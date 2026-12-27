@@ -36,7 +36,7 @@ function input(fetchImpl: typeof fetch, overrides: Partial<Parameters<typeof ext
 }
 
 describe('extractReferenceHotwords', () => {
-  it('requires the exact fixed-model profile version and returns no credential material', () => {
+  it('resolves a configured profile version for any model and returns no credential material', () => {
     const profile = {
       id: 'mimo-profile',
       version: 4,
@@ -49,21 +49,41 @@ describe('extractReferenceHotwords', () => {
     expect(resolveTrustedReferenceHotwordProfile([profile], 'mimo-profile', 4)).toEqual({
       id: 'mimo-profile',
       version: 4,
+      model: REFERENCE_HOTWORDS_MODEL,
       baseUrl: 'https://mimo.example/v1',
+    })
+    const customModelProfile = { ...profile, id: 'deepseek-profile', name: 'DeepSeek', model: 'deepseek-flash', base_url: 'https://api.deepseek.com' }
+    expect(resolveTrustedReferenceHotwordProfile([customModelProfile], 'deepseek-profile', 4, { model: 'deepseek-flash', baseUrl: 'https://api.deepseek.com' })).toEqual({
+      id: 'deepseek-profile',
+      version: 4,
+      model: 'deepseek-flash',
+      baseUrl: 'https://api.deepseek.com',
     })
     expect(() => resolveTrustedReferenceHotwordProfile([profile], 'mimo-profile', 3))
       .toThrow('REFERENCE_HOTWORD_PROFILE_NOT_FOUND')
-    expect(() => resolveTrustedReferenceHotwordProfile([{ ...profile, model: 'other-model' }], 'mimo-profile', 4))
+    expect(() => resolveTrustedReferenceHotwordProfile([{ ...profile, model: 'other-model' }], 'mimo-profile', 4, { model: REFERENCE_HOTWORDS_MODEL }))
       .toThrow('REFERENCE_HOTWORD_PROFILE_MODEL_MISMATCH')
     expect(() => resolveTrustedReferenceHotwordProfile([{ ...profile, has_api_key: false }], 'mimo-profile', 4))
       .toThrow('REFERENCE_HOTWORD_CREDENTIAL_MISSING')
   })
 
-  it('disambiguates a legacy ID shared by another model and rejects duplicate MiMo bindings', () => {
-    const profile = { id: 'legacy-id', version: 5, name: 'MiMo', model: REFERENCE_HOTWORDS_MODEL, base_url: 'https://mimo.example/v1', has_api_key: true }
-    const other = { ...profile, name: 'Other', model: 'other-model' }
-    expect(resolveTrustedReferenceHotwordProfile([other, profile], 'legacy-id', 5).baseUrl).toBe(profile.base_url)
-    expect(() => resolveTrustedReferenceHotwordProfile([profile, { ...profile, name: 'Second' }], 'legacy-id', 5)).toThrow('REFERENCE_HOTWORD_PROFILE_AMBIGUOUS')
+  it('disambiguates a legacy ID shared by another model via binding and rejects identical duplicates', () => {
+    const mimo = { id: 'legacy-id', version: 5, name: 'MiMo', model: REFERENCE_HOTWORDS_MODEL, base_url: 'https://mimo.example/v1', has_api_key: true }
+    const other = { ...mimo, name: 'DeepSeek', model: 'deepseek-flash', base_url: 'https://api.deepseek.com' }
+    expect(resolveTrustedReferenceHotwordProfile([other, mimo], 'legacy-id', 5, { model: REFERENCE_HOTWORDS_MODEL, baseUrl: mimo.base_url })).toEqual({
+      id: 'legacy-id',
+      version: 5,
+      model: REFERENCE_HOTWORDS_MODEL,
+      baseUrl: mimo.base_url,
+    })
+    expect(resolveTrustedReferenceHotwordProfile([other, mimo], 'legacy-id', 5, { model: 'deepseek-flash', baseUrl: other.base_url })).toEqual({
+      id: 'legacy-id',
+      version: 5,
+      model: 'deepseek-flash',
+      baseUrl: other.base_url,
+    })
+    expect(() => resolveTrustedReferenceHotwordProfile([other, mimo], 'legacy-id', 5)).toThrow('REFERENCE_HOTWORD_PROFILE_AMBIGUOUS')
+    expect(() => resolveTrustedReferenceHotwordProfile([mimo, { ...mimo, name: 'Second' }], 'legacy-id', 5, { model: REFERENCE_HOTWORDS_MODEL, baseUrl: mimo.base_url })).toThrow('REFERENCE_HOTWORD_PROFILE_AMBIGUOUS')
   })
 
   it('uses the fixed model and prompt, and returns only source-backed terms with metadata', async () => {
@@ -93,10 +113,10 @@ describe('extractReferenceHotwords', () => {
     expect(result.elapsed_ms).toBeGreaterThanOrEqual(0)
   })
 
-  it('requests independent terms while preserving complete names and numeric units', async () => {
-    const source = '高分辨率时空感知系统：360万按照注册资本投进来，力分辨率10mN，约20亿元。'
+  it('focuses on high-value proper nouns and domain terms while excluding generic numbers and filler terms', async () => {
+    const source = '高分辨率时空感知系统：使用 Qwen3-ASR、910B 和 10mN 传感器，预计今年收入超过70%。'
     const fetchImpl = vi.fn(async () => providerResponse(JSON.stringify({
-      terms: ['高分辨率时空感知系统', '360万', '注册资本', '力分辨率', '10mN', '约20亿元'],
+      terms: ['高分辨率时空感知系统', 'Qwen3-ASR', '910B', '10mN'],
     }))) as unknown as typeof fetch
 
     const result = await input(fetchImpl, { document: { ...document, content: source } })
@@ -104,13 +124,31 @@ describe('extractReferenceHotwords', () => {
     const payload = JSON.parse(String(request.body)) as { messages: { content: string }[] }
     const prompt = payload.messages[0].content
 
-    expect(REFERENCE_HOTWORDS_PROMPT_VERSION).toBe('asr-reference-hotwords-v4')
+    expect(REFERENCE_HOTWORDS_PROMPT_VERSION).toBe('asr-reference-hotwords-v5')
     expect(prompt).toContain('可独立识别的最小完整词项')
     expect(prompt).toContain('不要机械地按字数或空格拆分')
-    expect(prompt).toContain('“360万”和“注册资本”')
-    expect(prompt).toContain('“力分辨率”和“10mN”')
+    expect(prompt).toContain('不要抽取普通金额、数值、百分比、倍数、人数、日期或相对时间')
+    expect(prompt).toContain('不要抽取常见泛词、通用业务或财务词汇')
     expect(prompt).toContain('每个词项必须从速记原文连续拷贝')
-    expect(result.terms).toEqual(['高分辨率时空感知系统', '360万', '注册资本', '力分辨率', '10mN', '约20亿元'])
+    expect(result.terms).toEqual(['高分辨率时空感知系统', 'Qwen3-ASR', '910B', '10mN'])
+  })
+
+  it('supports a configured non-MiMo model when extracting hotwords', async () => {
+    const fetchImpl = vi.fn(async () => providerResponse(JSON.stringify({
+      terms: ['Qwen3-ASR'],
+    }), { model: 'deepseek-flash' })) as unknown as typeof fetch
+
+    const result = await input(fetchImpl, {
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-flash',
+    })
+    const [url, request] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
+    const payload = JSON.parse(String(request.body)) as Record<string, any>
+
+    expect(url).toBe('https://api.deepseek.com/chat/completions')
+    expect(payload.model).toBe('deepseek-flash')
+    expect(result.model).toBe('deepseek-flash')
+    expect(result.terms).toEqual(['Qwen3-ASR'])
   })
 
   it('extracts from all parts of long text, including boundary terms, and deduplicates overlaps', async () => {

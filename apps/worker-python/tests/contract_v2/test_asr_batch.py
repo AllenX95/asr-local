@@ -1,8 +1,17 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+import gc
+from pathlib import Path
+import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+import weakref
+
+import numpy as np
 
 from app.pipeline.asr_batch import (
     NullTranscriptionError,
@@ -10,13 +19,20 @@ from app.pipeline.asr_batch import (
     transcribe_with_isolation,
 )
 from app.pipeline.job_runner import (
+    ASR_CUDA_CANDIDATE_WINDOW_SIZE,
     BatchAttemptCancelled,
     BatchOutcomeFatalError,
     transcribe_audio_batch,
+    transcribe_segments,
 )
-from app.schemas import SpeakerSegment
-from app.pipeline.segment_types import Outcome
-from app.runtime.gpu_batch_scheduler import BatchCancelledError
+from app.schemas import SpeakerSegment, TaskSpec
+from app.pipeline.segment_types import BatchItemIdentity, Outcome, RuntimeKey
+from app.runtime.gpu_batch_scheduler import (
+    BatchCancelledError,
+    BatchIdentityRoutingError,
+    GpuBatchDispatcher,
+    SchedulerClosedError,
+)
 
 
 class _FakeModel:
@@ -269,6 +285,715 @@ class AsrBatchContractTests(unittest.TestCase):
                 workflow_id="wf-cancel",
                 attempt_id="attempt-cancel",
             )
+
+
+class _StubModelManager:
+    def __init__(
+        self,
+        model=None,
+        *,
+        batch_size: int = 4,
+        max_batch_size: int = 8,
+        runtime_key: RuntimeKey | None = None,
+    ) -> None:
+        self.model = model
+        self._batch_size = batch_size
+        self._max_batch_size = max_batch_size
+        self._runtime_key = runtime_key or RuntimeKey(model_path="models/Qwen")
+        self.clear_cache_calls = 0
+        self.close_calls = 0
+
+    def local_asr_model_name(self) -> str:
+        return "Qwen/Qwen3-ASR-1.7B"
+
+    def local_asr_batch_size(self) -> int:
+        return self._batch_size
+
+    def local_asr_max_batch_size(self) -> int:
+        return self._max_batch_size
+
+    def get_local_asr_model(self):
+        return self.model
+
+    def clear_cuda_cache(self) -> None:
+        self.clear_cache_calls += 1
+
+    def close_qwen_model(self) -> None:
+        self.close_calls += 1
+
+    def close_local_models(self) -> None:
+        self.close_calls += 1
+
+    def runtime_summary(self, include_device: bool = True) -> dict[str, str]:
+        return {
+            "device_map": self._runtime_key.device,
+            "torch_dtype": self._runtime_key.dtype,
+        }
+
+
+def _make_segments_and_audio(
+    durations_ms: list[int],
+    *,
+    sample_rate: int = 1_000,
+    gap_ms: int = 500,
+) -> tuple[list[SpeakerSegment], np.ndarray, int]:
+    segments: list[SpeakerSegment] = []
+    cursor = 0
+    for idx, dur in enumerate(durations_ms, start=1):
+        start_ms = cursor
+        end_ms = start_ms + dur
+        segments.append(
+            SpeakerSegment(
+                segment_id=f"segment-{idx:04d}",
+                speaker=f"SPEAKER_{(idx - 1) % 3}",
+                start_ms=start_ms,
+                end_ms=end_ms,
+                duration_ms=dur,
+            )
+        )
+        cursor = end_ms + gap_ms
+    total_ms = max(cursor, 1_000)
+    total_samples = int(round(total_ms * sample_rate / 1000))
+    audio = np.arange(total_samples, dtype=np.float32)
+    return segments, audio, total_ms
+
+
+def _make_task(root: Path, *, job_id: str = "job-win", terms: list[str] | None = None, force_external: bool = True) -> TaskSpec:
+    return TaskSpec(
+        job_id=job_id,
+        source_path=root / "source.wav",
+        output_dir=root,
+        output_file_name="out.md",
+        local_asr_model="qwen3_asr_1_7b",
+        enable_speaker_diarization=False,
+        force_external_diarization=force_external,
+        terms=list(terms or []),
+    )
+
+
+class CandidateWindowAndStreamingTests(unittest.TestCase):
+    def test_window_sizes_0_1_4_5_full_and_tail_preserve_first_4_original_order(self) -> None:
+        for count in (0, 1, 4, 5, 20, 23):
+            with self.subTest(segment_count=count):
+                submitted_windows: list[list[tuple[str, int, int]]] = []
+
+                class RecordingExecutor:
+                    target_batch_size = 4
+                    runtime_key = RuntimeKey(model_path="models/Qwen")
+
+                    def submit_attempt(self, items):
+                        submitted_windows.append(
+                            [(item.identity.segment_id, item.identity.ordinal, int(item.duration_ms or 0)) for item in items]
+                        )
+                        futures = []
+                        for item in items:
+                            future: Future[Outcome] = Future()
+                            future.set_result(
+                                Outcome(
+                                    identity=item.identity,
+                                    result=SimpleNamespace(text=f"txt:{item.identity.segment_id}", language="zh"),
+                                )
+                            )
+                            futures.append(future)
+                        return futures
+
+                # Alternating short/long durations to verify sorting behavior per window.
+                durations = [1_000 if i % 2 == 0 else 7_000 + (i * 100) for i in range(count)]
+                segments, audio, total_ms = _make_segments_and_audio(durations, sample_rate=1_000)
+                progress_events: list[dict] = []
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    result = transcribe_segments(
+                        _make_task(root, job_id=f"job-count-{count}", force_external=False),
+                        audio=audio,
+                        sample_rate=1_000,
+                        speaker_segments=segments,
+                        total_ms=total_ms,
+                        job_dir=root,
+                        emit=lambda _job_id, update: progress_events.append(update),
+                        model_manager=_StubModelManager(),
+                        batch_executor=RecordingExecutor(),
+                        workflow_id=f"wf-{count}",
+                        attempt_id="att-1",
+                    )
+
+                self.assertEqual([seg.segment_id for seg in result], [seg.segment_id for seg in segments])
+                self.assertEqual([seg.text for seg in result], [f"txt:{seg.segment_id}" for seg in segments])
+                transcribing_events = [e for e in progress_events if e.get("stage") == "transcribing"]
+                self.assertEqual(
+                    [e["current_segment_index"] for e in transcribing_events],
+                    list(range(1, count + 1)),
+                )
+                self.assertTrue(all(e["batch_size"] == 4 for e in transcribing_events))
+
+                if count == 0:
+                    self.assertEqual(submitted_windows, [])
+                elif count <= 4:
+                    self.assertEqual(len(submitted_windows), 1)
+                    self.assertEqual(
+                        [item[0] for item in submitted_windows[0]],
+                        [seg.segment_id for seg in segments],
+                    )
+                else:
+                    # First window is always first 4 in original order.
+                    self.assertEqual(
+                        [item[0] for item in submitted_windows[0]],
+                        [seg.segment_id for seg in segments[:4]],
+                    )
+                    # Subsequent windows are full candidate windows (16) + tail,
+                    # grouped by 5s bucket in first-appearance order and sorted
+                    # descending within each bucket.
+                    expected_sizes = [4]
+                    rem = count - 4
+                    while rem > 0:
+                        take = min(ASR_CUDA_CANDIDATE_WINDOW_SIZE, rem)
+                        expected_sizes.append(take)
+                        rem -= take
+                    self.assertEqual([len(w) for w in submitted_windows], expected_sizes)
+                    for window in submitted_windows[1:]:
+                        buckets = [item[2] // 5_000 for item in window]
+                        # Each bucket must appear as one contiguous run.
+                        seen_buckets: set[int] = set()
+                        prev_b: int | None = None
+                        for b in buckets:
+                            if b != prev_b:
+                                self.assertNotIn(b, seen_buckets)
+                                seen_buckets.add(b)
+                                prev_b = b
+                        # Within each bucket, durations are descending.
+                        for b in seen_buckets:
+                            b_durs = [item[2] for item in window if item[2] // 5_000 == b]
+                            self.assertEqual(b_durs, sorted(b_durs, reverse=True))
+
+    def test_batch_size_one_degrades_to_original_order_window_of_one(self) -> None:
+        submitted_windows: list[list[str]] = []
+
+        class RecordingExecutor:
+            target_batch_size = 1
+            runtime_key = RuntimeKey(model_path="models/Qwen")
+
+            def submit_attempt(self, items):
+                submitted_windows.append([item.identity.segment_id for item in items])
+                futures = []
+                for item in items:
+                    f: Future[Outcome] = Future()
+                    f.set_result(Outcome(identity=item.identity, result=SimpleNamespace(text=item.identity.segment_id, language="zh")))
+                    futures.append(f)
+                return futures
+
+        segments, audio, total_ms = _make_segments_and_audio([1_000, 9_000, 2_000, 8_000, 3_000, 7_000], sample_rate=1_000)
+        progress_events: list[dict] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = transcribe_segments(
+                _make_task(root, job_id="job-bs1", force_external=False),
+                audio=audio,
+                sample_rate=1_000,
+                speaker_segments=segments,
+                total_ms=total_ms,
+                job_dir=root,
+                emit=lambda _job_id, update: progress_events.append(update),
+                model_manager=_StubModelManager(batch_size=1),
+                batch_executor=RecordingExecutor(),
+                workflow_id="wf-bs1",
+                attempt_id="att-1",
+            )
+        self.assertEqual(submitted_windows, [[seg.segment_id] for seg in segments])
+        self.assertEqual([seg.segment_id for seg in result], [seg.segment_id for seg in segments])
+        transcribing = [e for e in progress_events if e.get("stage") == "transcribing"]
+        self.assertTrue(all(e["batch_size"] == 1 for e in transcribing))
+
+    def test_stable_descending_sort_preserves_original_order_for_equal_durations_and_cross_buckets(self) -> None:
+        submitted: list[list[tuple[str, int]]] = []
+
+        class RecordingExecutor:
+            target_batch_size = 4
+            runtime_key = RuntimeKey(model_path="models/Qwen")
+
+            def submit_attempt(self, items):
+                submitted.append([(item.identity.segment_id, int(item.duration_ms or 0)) for item in items])
+                return [
+                    self._done(Outcome(identity=item.identity, result=SimpleNamespace(text=item.identity.segment_id, language="zh")))
+                    for item in items
+                ]
+
+            @staticmethod
+            def _done(outcome: Outcome) -> Future[Outcome]:
+                f: Future[Outcome] = Future()
+                f.set_result(outcome)
+                return f
+
+        # First 4 (original): 1s, 6s, 2s, 11s
+        # Next 8 (bucket first-appearance order: b0 (seg5=3s) -> b1 (seg6=8s) -> b2 (seg7=14s);
+        # within each bucket stable descending by duration):
+        durations = [1_000, 6_000, 2_000, 11_000, 3_000, 8_000, 14_000, 3_000, 2_000, 8_000, 3_000, 8_000]
+        segments, audio, total_ms = _make_segments_and_audio(durations, sample_rate=1_000)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = transcribe_segments(
+                _make_task(root, job_id="job-stable", force_external=False),
+                audio=audio,
+                sample_rate=1_000,
+                speaker_segments=segments,
+                total_ms=total_ms,
+                job_dir=root,
+                model_manager=_StubModelManager(),
+                batch_executor=RecordingExecutor(),
+                workflow_id="wf-stable",
+                attempt_id="att-1",
+            )
+        self.assertEqual([seg.segment_id for seg in result], [seg.segment_id for seg in segments])
+        self.assertEqual(
+            [seg_id for seg_id, _dur in submitted[0]],
+            ["segment-0001", "segment-0002", "segment-0003", "segment-0004"],
+        )
+        self.assertEqual(
+            [seg_id for seg_id, _dur in submitted[1]],
+            [
+                "segment-0005",  # b0: 3s (tie #1, bucket appears first at pos 0)
+                "segment-0008",  # b0: 3s (tie #2)
+                "segment-0011",  # b0: 3s (tie #3)
+                "segment-0009",  # b0: 2s
+                "segment-0006",  # b1: 8s (tie #1, bucket appears second at pos 1)
+                "segment-0010",  # b1: 8s (tie #2)
+                "segment-0012",  # b1: 8s (tie #3)
+                "segment-0007",  # b2: 14s (bucket appears third at pos 2)
+            ],
+        )
+
+    def test_contiguous_prefix_streams_early_on_out_of_order_completion_and_never_jumps(self) -> None:
+        # Window 1 (first 4 segments): original order [seg1, seg2, seg3, seg4]
+        # Complete in order: seg3, seg1, seg4, seg2.
+        # Expected progress emission timing:
+        #   - after seg3 finishes: NOTHING emitted yet (seg1, seg2 incomplete)
+        #   - after seg1 finishes: seg1 emitted immediately (BEFORE seg2/seg4!)
+        #   - after seg4 finishes: STILL nothing new (seg2 incomplete)
+        #   - after seg2 finishes: seg2, seg3, seg4 flush in strict order [2, 3, 4]
+        futures_by_seg: dict[str, Future[Outcome]] = {}
+        identities_by_seg: dict[str, BatchItemIdentity] = {}
+        submitted_ready = threading.Event()
+
+        class ControlledExecutor:
+            target_batch_size = 4
+            runtime_key = RuntimeKey(model_path="models/Qwen")
+
+            def submit_attempt(self, items):
+                result_futures = []
+                for item in items:
+                    f: Future[Outcome] = Future()
+                    futures_by_seg[item.identity.segment_id] = f
+                    identities_by_seg[item.identity.segment_id] = item.identity
+                    result_futures.append(f)
+                submitted_ready.set()
+                return result_futures
+
+        emitted: list[tuple[int, str, int]] = []
+        emitted_event_1 = threading.Event()
+        emitted_event_4 = threading.Event()
+
+        def on_emit(_job_id: str, update: dict) -> None:
+            if update.get("stage") == "transcribing" and "current_segment_index" in update:
+                emitted.append(
+                    (
+                        update["current_segment_index"],
+                        update["current_speaker_label"],
+                        update["processed_ms"],
+                    )
+                )
+                if update["current_segment_index"] == 1:
+                    emitted_event_1.set()
+                if update["current_segment_index"] == 4:
+                    emitted_event_4.set()
+
+        segments, audio, total_ms = _make_segments_and_audio([2_000, 1_000, 3_000, 4_000], sample_rate=1_000)
+        holder: dict[str, object] = {}
+
+        def run_worker() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                holder["result"] = transcribe_segments(
+                    _make_task(root, job_id="job-stream", force_external=False),
+                    audio=audio,
+                    sample_rate=1_000,
+                    speaker_segments=segments,
+                    total_ms=total_ms,
+                    job_dir=root,
+                    emit=on_emit,
+                    model_manager=_StubModelManager(),
+                    batch_executor=ControlledExecutor(),
+                    workflow_id="wf-stream",
+                    attempt_id="att-1",
+                )
+
+        worker = threading.Thread(target=run_worker, daemon=True)
+        worker.start()
+        self.assertTrue(submitted_ready.wait(timeout=3))
+
+        # Complete seg3 first -> must not jump ahead.
+        futures_by_seg["segment-0003"].set_result(
+            Outcome(identity=identities_by_seg["segment-0003"], result=SimpleNamespace(text="t3", language="zh"))
+        )
+        time.sleep(0.05)
+        self.assertEqual(emitted, [])
+
+        # Complete seg1 -> must emit seg1 immediately while seg2 & seg4 are still pending!
+        futures_by_seg["segment-0001"].set_result(
+            Outcome(identity=identities_by_seg["segment-0001"], result=SimpleNamespace(text="t1", language="zh"))
+        )
+        self.assertTrue(emitted_event_1.wait(timeout=3))
+        self.assertEqual([row[0] for row in emitted], [1])
+        self.assertEqual(emitted[0][2], segments[0].end_ms)
+
+        # Complete seg4 -> still blocked on seg2.
+        futures_by_seg["segment-0004"].set_result(
+            Outcome(identity=identities_by_seg["segment-0004"], result=SimpleNamespace(text="t4", language="zh"))
+        )
+        time.sleep(0.05)
+        self.assertEqual([row[0] for row in emitted], [1])
+
+        # Complete seg2 -> seg2, seg3, seg4 flush in strict order.
+        futures_by_seg["segment-0002"].set_result(
+            Outcome(identity=identities_by_seg["segment-0002"], result=SimpleNamespace(text="t2", language="zh"))
+        )
+        self.assertTrue(emitted_event_4.wait(timeout=3))
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([row[0] for row in emitted], [1, 2, 3, 4])
+        self.assertEqual([row[2] for row in emitted], [seg.end_ms for seg in segments])
+        self.assertEqual([seg.text for seg in holder["result"]], ["t1", "t2", "t3", "t4"])
+
+    def test_empty_audio_and_single_segment_error_stay_isolated_in_sorted_window(self) -> None:
+        # 6 segments: first 4 original; second window has seg5 (empty) + seg6 (fails) + seg7 (succeeds)
+        # Put empty audio at seg5 by setting start_ms == end_ms == total_ms with force_external=False.
+        durations = [1_000, 1_000, 1_000, 1_000, 0, 2_000, 8_000]
+        segments, audio, total_ms = _make_segments_and_audio(durations, sample_rate=1_000)
+
+        class SelectiveErrorExecutor:
+            target_batch_size = 4
+            runtime_key = RuntimeKey(model_path="models/Qwen")
+
+            def submit_attempt(self, items):
+                futures = []
+                for item in items:
+                    f: Future[Outcome] = Future()
+                    if item.identity.segment_id == "segment-0006":
+                        f.set_result(Outcome(identity=item.identity, error=RuntimeError("single seg boom")))
+                    else:
+                        f.set_result(Outcome(identity=item.identity, result=SimpleNamespace(text=f"ok:{item.identity.segment_id}", language="zh")))
+                    futures.append(f)
+                return futures
+
+        warnings: list[dict] = []
+        progress_events: list[dict] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = transcribe_segments(
+                _make_task(root, job_id="job-mixed", force_external=False),
+                audio=audio,
+                sample_rate=1_000,
+                speaker_segments=segments,
+                total_ms=total_ms,
+                job_dir=root,
+                emit=lambda _job_id, update: progress_events.append(update),
+                model_manager=_StubModelManager(),
+                batch_executor=SelectiveErrorExecutor(),
+                workflow_id="wf-mixed",
+                attempt_id="att-1",
+                warnings=warnings,
+            )
+
+        self.assertEqual([seg.segment_id for seg in result], [seg.segment_id for seg in segments])
+        self.assertEqual(result[4].text, "")
+        self.assertEqual(result[5].text, "")
+        self.assertEqual(result[6].text, "ok:segment-0007")
+        self.assertEqual([(w["segment_id"], w["code"]) for w in warnings], [
+            ("segment-0005", "ASR_EMPTY_AUDIO"),
+            ("segment-0006", "ASR_SEGMENT_FAILED"),
+        ])
+
+    def test_identity_mismatch_duplicate_and_wrong_future_count_raise_fatal_error(self) -> None:
+        base_inputs = [
+            (1, SpeakerSegment("s1", "Speaker 1", 0, 1_000, 1_000), [1, 2]),
+            (2, SpeakerSegment("s2", "Speaker 1", 1_000, 2_000, 1_000), [3, 4]),
+        ]
+
+        # 1. Mismatched identity (swapped between futures)
+        class SwappedIdentityExecutor:
+            def submit_attempt(self, items):
+                f0, f1 = Future(), Future()
+                f0.set_result(Outcome(identity=items[1].identity, result=SimpleNamespace(text="wrong")))
+                f1.set_result(Outcome(identity=items[0].identity, result=SimpleNamespace(text="wrong")))
+                return [f0, f1]
+
+        with self.assertRaises(BatchOutcomeFatalError):
+            transcribe_audio_batch(
+                model=None,
+                batch_inputs=base_inputs,
+                sample_rate=16_000,
+                context="",
+                language=None,
+                job_id="job-mismatch",
+                batch_executor=SwappedIdentityExecutor(),
+                workflow_id="wf-1",
+                attempt_id="att-1",
+            )
+
+        # 2. Duplicate future object
+        class DuplicateFutureExecutor:
+            def submit_attempt(self, items):
+                f = Future()
+                f.set_result(Outcome(identity=items[0].identity, result=SimpleNamespace(text="ok")))
+                return [f, f]
+
+        with self.assertRaises(BatchOutcomeFatalError):
+            transcribe_audio_batch(
+                model=None,
+                batch_inputs=base_inputs,
+                sample_rate=16_000,
+                context="",
+                language=None,
+                job_id="job-dup-future",
+                batch_executor=DuplicateFutureExecutor(),
+                workflow_id="wf-1",
+                attempt_id="att-1",
+            )
+
+        # 3. Missing future (count mismatch)
+        class MissingFutureExecutor:
+            def submit_attempt(self, items):
+                f = Future()
+                f.set_result(Outcome(identity=items[0].identity, result=SimpleNamespace(text="ok")))
+                return [f]
+
+        with self.assertRaises(BatchOutcomeFatalError):
+            transcribe_audio_batch(
+                model=None,
+                batch_inputs=base_inputs,
+                sample_rate=16_000,
+                context="",
+                language=None,
+                job_id="job-missing-future",
+                batch_executor=MissingFutureExecutor(),
+                workflow_id="wf-1",
+                attempt_id="att-1",
+            )
+
+    def test_scheduler_closed_and_routing_errors_propagate_not_warning_placeholder(self) -> None:
+        for exc_cls in (SchedulerClosedError, BatchIdentityRoutingError):
+            with self.subTest(error=exc_cls.__name__):
+                class RaisingExecutor:
+                    target_batch_size = 4
+                    runtime_key = RuntimeKey(model_path="models/Qwen")
+
+                    def submit_attempt(self, _items):
+                        raise exc_cls("fatal runtime boundary error")
+
+                segments, audio, total_ms = _make_segments_and_audio([1_000, 2_000], sample_rate=1_000)
+                warnings: list[dict] = []
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    with self.assertRaises(exc_cls):
+                        transcribe_segments(
+                            _make_task(root, job_id="job-fatal-prop", force_external=False),
+                            audio=audio,
+                            sample_rate=1_000,
+                            speaker_segments=segments,
+                            total_ms=total_ms,
+                            job_dir=root,
+                            model_manager=_StubModelManager(),
+                            batch_executor=RaisingExecutor(),
+                            workflow_id="wf-prop",
+                            attempt_id="att-1",
+                            warnings=warnings,
+                        )
+                self.assertEqual(warnings, [])
+
+    def test_four_30_4s_segments_still_obey_120s_dispatcher_budget(self) -> None:
+        calls: list[int] = []
+
+        class BudgetMockModel:
+            def transcribe(self, *, audio, context, language, return_time_stamps):
+                calls.append(len(audio))
+                return [SimpleNamespace(text=f"dur-{len(chunk[0])}", language="zh") for chunk in audio]
+
+        runtime_key = RuntimeKey(model_path="models/Qwen")
+        manager = _StubModelManager(BudgetMockModel(), runtime_key=runtime_key)
+        dispatcher = GpuBatchDispatcher(manager, runtime_key, coalesce_window_ms=0)
+        try:
+            # 8 segments of 30_000ms each with force_external_diarization=True -> ±200ms padding = 30_400ms
+            # Window 0: first 4 (each ~30_400ms, 1st segment starts at 0 so 30_200ms, 4*30_400=121_600 > 120_000 -> split 3+1!)
+            # Window 1: next 4 (each 30_400ms -> 4*30_400=121_600 > 120_000 -> split 3+1!)
+            segments = []
+            for idx in range(8):
+                start = 500 + idx * 31_000
+                segments.append(
+                    SpeakerSegment(f"segment-{idx + 1:04d}", "Speaker 1", start, start + 30_000, 30_000)
+                )
+            total_ms = 500 + 8 * 31_000 + 500
+            # Lightweight sample_rate=100 so audio array is tiny (~25k floats) while exact ms durations are 30_400ms.
+            audio = np.zeros(int(total_ms * 100 / 1000), dtype=np.float32)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = transcribe_segments(
+                    _make_task(root, job_id="job-budget", force_external=True),
+                    audio=audio,
+                    sample_rate=100,
+                    speaker_segments=segments,
+                    total_ms=total_ms,
+                    job_dir=root,
+                    model_manager=manager,
+                    batch_executor=dispatcher,
+                    workflow_id="wf-budget",
+                    attempt_id="att-1",
+                )
+            self.assertEqual(len(result), 8)
+            self.assertTrue(all(batch_len <= 3 for batch_len in calls), f"unexpected batch sizes: {calls}")
+            self.assertEqual(calls, [3, 1, 3, 1])
+        finally:
+            dispatcher.close()
+        self.assertEqual(manager.close_calls, 1)
+
+    def test_parallel_workflows_different_hotwords_cancel_retry_and_oom_isolation(self) -> None:
+        # Tests:
+        # 1. Two parallel workflows with distinct hotwords (context) sharing one GpuBatchDispatcher
+        # 2. Cancel workflow B mid-run while A continues unaffected, then retry B with new attempt_id
+        # 3. Inject one CUDA OOM on a multi-item batch to confirm recursive split & cache clear
+        oom_triggered = False
+        b_started = threading.Event()
+        release_b = threading.Event()
+        lock = threading.Lock()
+
+        class ParallelMockModel:
+            def transcribe(self, *, audio, context, language, return_time_stamps):
+                nonlocal oom_triggered
+                if any("HOTWORD_BETA" in ctx for ctx in context):
+                    b_started.set()
+                    release_b.wait(timeout=2.0)
+                with lock:
+                    if not oom_triggered and len(audio) > 1 and any("HOTWORD_ALPHA" in ctx for ctx in context):
+                        oom_triggered = True
+                        raise RuntimeError("CUDA out of memory")
+                return [
+                    SimpleNamespace(
+                        text=f"ctx={ctx}|len={len(chunk[0])}",
+                        language="zh",
+                    )
+                    for chunk, ctx in zip(audio, context)
+                ]
+
+        runtime_key = RuntimeKey(model_path="models/Qwen")
+        manager = _StubModelManager(ParallelMockModel(), runtime_key=runtime_key)
+        dispatcher = GpuBatchDispatcher(manager, runtime_key, coalesce_window_ms=10)
+        try:
+            durations = [1_000, 6_000, 2_000, 7_000, 1_500, 8_000, 2_500, 9_000, 3_000, 6_500]
+            segs_a, audio_a, total_a = _make_segments_and_audio(durations, sample_rate=1_000)
+            segs_b, audio_b, total_b = _make_segments_and_audio(durations, sample_rate=1_000)
+
+            results: dict[str, object] = {}
+            progress_a: list[int] = []
+
+            def run_a() -> None:
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    results["a"] = transcribe_segments(
+                        _make_task(root, job_id="wf-alpha", terms=["HOTWORD_ALPHA"], force_external=False),
+                        audio=audio_a,
+                        sample_rate=1_000,
+                        speaker_segments=segs_a,
+                        total_ms=total_a,
+                        job_dir=root,
+                        emit=lambda _id, upd: progress_a.append(upd["current_segment_index"])
+                        if upd.get("stage") == "transcribing" and "current_segment_index" in upd
+                        else None,
+                        model_manager=manager,
+                        batch_executor=dispatcher,
+                        workflow_id="wf-alpha",
+                        attempt_id="att-a1",
+                    )
+
+            def run_b(attempt_id: str, key: str) -> None:
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    try:
+                        results[key] = transcribe_segments(
+                            _make_task(root, job_id="wf-beta", terms=["HOTWORD_BETA"], force_external=False),
+                            audio=audio_b,
+                            sample_rate=1_000,
+                            speaker_segments=segs_b,
+                            total_ms=total_b,
+                            job_dir=root,
+                            model_manager=manager,
+                            batch_executor=dispatcher,
+                            workflow_id="wf-beta",
+                            attempt_id=attempt_id,
+                        )
+                    except BatchAttemptCancelled:
+                        results[key] = "cancelled"
+
+            ta = threading.Thread(target=run_a, daemon=True)
+            tb1 = threading.Thread(target=run_b, args=("att-b1", "b1"), daemon=True)
+            ta.start()
+            tb1.start()
+
+            self.assertTrue(b_started.wait(timeout=3))
+            dispatcher.cancel("wf-beta", "att-b1")
+            release_b.set()
+
+            ta.join(timeout=5)
+            tb1.join(timeout=5)
+            self.assertFalse(ta.is_alive())
+            self.assertFalse(tb1.is_alive())
+            self.assertEqual(results.get("b1"), "cancelled")
+
+            # Verify A completed cleanly with its own hotwords and contiguous monotonic progress.
+            a_segments = results["a"]
+            self.assertEqual([seg.segment_id for seg in a_segments], [seg.segment_id for seg in segs_a])
+            self.assertTrue(all("HOTWORD_ALPHA" in seg.text and "HOTWORD_BETA" not in seg.text for seg in a_segments))
+            self.assertEqual(progress_a, list(range(1, len(segs_a) + 1)))
+            self.assertGreaterEqual(manager.clear_cache_calls, 1)
+
+            # Retry B with new attempt_id -> succeeds cleanly with its own hotwords.
+            run_b("att-b2", "b2")
+            b2_segments = results["b2"]
+            self.assertEqual([seg.segment_id for seg in b2_segments], [seg.segment_id for seg in segs_b])
+            self.assertTrue(all("HOTWORD_BETA" in seg.text and "HOTWORD_ALPHA" not in seg.text for seg in b2_segments))
+        finally:
+            dispatcher.close()
+        self.assertEqual(manager.close_calls, 1)
+
+    def test_window_releases_audio_references_after_completion(self) -> None:
+        class SimpleModel:
+            def transcribe(self, *, audio, context, language, return_time_stamps):
+                return [SimpleNamespace(text="ok", language="zh") for _ in audio]
+
+        runtime_key = RuntimeKey(model_path="models/Qwen")
+        manager = _StubModelManager(SimpleModel(), runtime_key=runtime_key)
+        dispatcher = GpuBatchDispatcher(manager, runtime_key, coalesce_window_ms=0)
+        try:
+            def run_once():
+                segs, audio, total_ms = _make_segments_and_audio([1_000, 6_000, 2_000, 7_000, 1_500, 8_000], sample_rate=1_000)
+                ref = weakref.ref(audio)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    transcribe_segments(
+                        _make_task(root, job_id="job-gc", force_external=False),
+                        audio=audio,
+                        sample_rate=1_000,
+                        speaker_segments=segs,
+                        total_ms=total_ms,
+                        job_dir=root,
+                        model_manager=manager,
+                        batch_executor=dispatcher,
+                        workflow_id="wf-gc",
+                        attempt_id="att-1",
+                    )
+                return ref
+
+            audio_ref = run_once()
+            gc.collect()
+            self.assertIsNone(audio_ref())
+        finally:
+            dispatcher.close()
 
 
 if __name__ == "__main__":

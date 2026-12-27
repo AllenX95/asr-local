@@ -13,7 +13,7 @@ const vendorTomlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '
 const TOML = (existsSync(vendorTomlPath) ? require(vendorTomlPath) : require('@iarna/toml')) as typeof import('@iarna/toml')
 
 type JsonObject = Record<string, any>
-const SUMMARY_TEMPLATE_CATALOG_VERSION = 18
+const SUMMARY_TEMPLATE_CATALOG_VERSION = 19
 const SUMMARY_POLICY_SNAPSHOT = Object.freeze({ id: 'asr-reference-mutual-check', version: 1 })
 
 export interface ReferenceDocumentSnapshot {
@@ -225,6 +225,25 @@ function normalizedProfileRecord(raw: JsonObject, prefix: string): JsonObject {
   return { ...raw, ...normalizeProfile(raw, prefix) }
 }
 
+function normalizeHotwordList(input: unknown): string[] {
+  const rawList = Array.isArray(input)
+    ? input.map((item) => String(item ?? ''))
+    : typeof input === 'string'
+      ? input.split(/\r?\n/u)
+      : []
+  const terms: string[] = []
+  const seen = new Set<string>()
+  for (const item of rawList) {
+    const term = item.trim()
+    if (!term || /[\p{Cc}\p{Cf}]/u.test(term)) continue
+    const key = term.normalize('NFKC').toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    terms.push(term)
+  }
+  return terms
+}
+
 export class HostServices {
   private readonly configDir: string
   private readonly outputsRoot: string
@@ -237,7 +256,7 @@ export class HostServices {
     await mkdir(this.configDir, { recursive: true })
     await mkdir(this.outputsRoot, { recursive: true })
     if (this.legacyConfigDir && path.resolve(this.legacyConfigDir) !== path.resolve(this.configDir)) {
-      for (const name of ['models.toml', 'summary_templates.toml', 'asr_profiles.toml', 'summary_profiles.toml']) {
+      for (const name of ['models.toml', 'summary_templates.toml', 'asr_profiles.toml', 'summary_profiles.toml', 'hotword_settings.toml']) {
         const source = path.join(this.legacyConfigDir, name)
         const target = path.join(this.configDir, name)
         if (!existsSync(target) && existsSync(source)) await copyFile(source, target)
@@ -489,6 +508,23 @@ export class HostServices {
     const filePath = path.join(this.configDir, 'summary_templates.toml'); const raw = await readToml(filePath, { templates: [], catalog_version: SUMMARY_TEMPLATE_CATALOG_VERSION }); const name = nameInput.trim().toLowerCase()
     const templates = (raw.templates ?? []).filter((item: JsonObject) => String(item.name).toLowerCase() !== name)
     await writeToml(filePath, canonicalTemplateRoot(raw, templates, Math.max(catalogVersion(raw), SUMMARY_TEMPLATE_CATALOG_VERSION))); return this.loadTemplates()
+  }
+
+  async loadHotwordSettings(): Promise<{ profile_name: string; default_hotwords: string[] }> {
+    const raw = await readToml(path.join(this.configDir, 'hotword_settings.toml'), { profile_name: '', default_hotwords: [] })
+    return {
+      profile_name: String(raw.profile_name ?? '').trim(),
+      default_hotwords: normalizeHotwordList(raw.default_hotwords),
+    }
+  }
+
+  async saveHotwordSettings(input: JsonObject): Promise<{ profile_name: string; default_hotwords: string[] }> {
+    const next = {
+      profile_name: String(input.profile_name ?? '').trim(),
+      default_hotwords: normalizeHotwordList(input.default_hotwords),
+    }
+    await writeToml(path.join(this.configDir, 'hotword_settings.toml'), next)
+    return this.loadHotwordSettings()
   }
 
   async catalogs(): Promise<JsonObject> {

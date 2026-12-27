@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ReferenceHotwordExtractionResult, WorkflowSummaryProfile, WorkflowSummaryTemplate } from '../src/ipc/workerTypes'
 import {
   isSameReferenceHotwordRequest,
+  matchingReferenceHotwordProfiles,
   mergeReferenceHotwords,
   parseHotwordInput,
+  preferredReferenceHotwordProfileName,
   formatReferenceHotwordError,
   runReferenceHotwordBatch,
   type ReferenceHotwordRequestIdentity,
@@ -210,6 +212,7 @@ describe('reference hotword workflow state', () => {
       devicePolicy: 'auto',
       recordingBackground: '',
       hotwordsText: merged.text,
+      defaultHotwords: ['ExtractedTerm', 'PermanentOrg'],
       extraInstruction: '',
       profile,
       template,
@@ -217,8 +220,18 @@ describe('reference hotword workflow state', () => {
       outputDir: 'outputs',
     })
 
-    expect(draft.transcription.prompt_input.hotwords).toEqual(['ManualTerm', 'ExtractedTerm'])
+    expect(draft.transcription.prompt_input.hotwords).toEqual(['ManualTerm', 'ExtractedTerm', 'PermanentOrg'])
     expect(draft.summary.reference_documents).toEqual([{ path: 'notes.md' }, { path: 'other.md' }])
+  })
+
+  it('allows any configured profile for hotword extraction and respects configured profile preference', () => {
+    const deepseek = { name: 'dfv4.1', model: 'deepseek-flash', base_url: 'https://api.deepseek.com', auth_mode: 'bearer' }
+    const mimo = { name: 'mimo-v2.6', model: 'mimo-v2.6-flash', base_url: 'https://api.xiaomimimo.com/v1', auth_mode: 'bearer' }
+    expect(matchingReferenceHotwordProfiles([deepseek, mimo])).toEqual([deepseek, mimo])
+    expect(preferredReferenceHotwordProfileName([deepseek, mimo], 'dfv4.1', mimo)).toBe('dfv4.1')
+    expect(preferredReferenceHotwordProfileName([deepseek, mimo], '', deepseek)).toBe('mimo-v2.6')
+    expect(preferredReferenceHotwordProfileName([deepseek], '', deepseek)).toBe('dfv4.1')
+    expect(preferredReferenceHotwordProfileName([deepseek, mimo], 'deleted-profile', deepseek)).toBe('mimo-v2.6')
   })
 
   it('passes all 500 hotwords into the ASR draft without truncating them', () => {

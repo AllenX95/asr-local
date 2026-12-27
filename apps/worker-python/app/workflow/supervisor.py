@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -600,15 +601,44 @@ class WorkflowSupervisor:
             attempt_id = running["attempt"]["attempt_id"]
             loop = asyncio.get_running_loop()
             latest_progress: dict[str, Any] = {"phase": "starting_transcription", "detail": "正在启动转录"}
-            progress_tasks: set[asyncio.Task[None]] = set()
+            pending_progress: deque[tuple[dict[str, Any], bool]] = deque()
+            progress_drain_task: asyncio.Task[None] | None = None
+
+            async def drain_progress() -> None:
+                nonlocal progress_drain_task
+                try:
+                    while pending_progress:
+                        merged_update, has_warning = pending_progress.popleft()
+                        await self._record_transcription_progress(
+                            running["workflow_id"],
+                            attempt_id,
+                            merged_update,
+                            heartbeat=False,
+                            force_record=has_warning,
+                        )
+                finally:
+                    progress_drain_task = None
+                    if pending_progress:
+                        progress_drain_task = asyncio.create_task(drain_progress())
 
             def report_progress(update: dict[str, Any]) -> None:
-                latest_progress.update(update)
-                def schedule() -> None:
-                    task = asyncio.create_task(self._record_transcription_progress(running["workflow_id"], attempt_id, dict(latest_progress), heartbeat=False))
-                    progress_tasks.add(task)
-                    task.add_done_callback(progress_tasks.discard)
-                loop.call_soon_threadsafe(schedule)
+                copied_update = dict(update)
+
+                def enqueue() -> None:
+                    nonlocal progress_drain_task
+                    has_warning = _is_warning_progress_update(copied_update)
+                    latest_progress.update(copied_update)
+                    snapshot_update = dict(latest_progress)
+                    for transient_key in _TRANSIENT_PROGRESS_KEYS:
+                        latest_progress.pop(transient_key, None)
+                    pending_progress.append((snapshot_update, has_warning))
+                    if progress_drain_task is None or progress_drain_task.done():
+                        progress_drain_task = asyncio.create_task(drain_progress())
+
+                try:
+                    loop.call_soon_threadsafe(enqueue)
+                except RuntimeError:
+                    return
 
             heartbeat_task = asyncio.create_task(
                 self._transcription_heartbeat(running["workflow_id"], attempt_id, latest_progress),
@@ -623,8 +653,10 @@ class WorkflowSupervisor:
             finally:
                 heartbeat_task.cancel()
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
-                if progress_tasks:
-                    await asyncio.gather(*progress_tasks, return_exceptions=True)
+                await asyncio.sleep(0)
+                while progress_drain_task is not None:
+                    active_drain = progress_drain_task
+                    await asyncio.gather(active_drain, return_exceptions=True)
             # Blocking model calls cannot always be interrupted safely. Honor
             # pending control before publishing their result so cancellation
             # never creates a late transcript artifact.
@@ -771,15 +803,23 @@ class WorkflowSupervisor:
             await asyncio.sleep(self.heartbeat_interval_seconds)
             await self._record_transcription_progress(workflow_id, attempt_id, dict(latest), heartbeat=True)
 
-    async def _record_transcription_progress(self, workflow_id: str, attempt_id: str, update: dict[str, Any], *, heartbeat: bool) -> None:
+    async def _record_transcription_progress(
+        self,
+        workflow_id: str,
+        attempt_id: str,
+        update: dict[str, Any],
+        *,
+        heartbeat: bool,
+        force_record: bool = False,
+    ) -> None:
         async with self._mutation_lock(workflow_id):
             current = self.registry.get_snapshot(workflow_id)
             if current["attempt"]["attempt_id"] != attempt_id or current["status"] != "running" or current["stage"] != "transcribing":
                 return
             now = self.clock()
-            next_snapshot = json.loads(json.dumps(current))
-            progress = next_snapshot["progress"]
-            previous_phase = next_snapshot["progress"].get("phase")
+            previous_progress = current.get("progress", {})
+            progress = dict(previous_progress)
+            previous_phase = progress.get("phase")
             phase = str(update.get("phase") or previous_phase or "transcribing")
             progress["phase"] = phase
             progress["detail"] = str(update.get("detail") or progress.get("detail") or phase)
@@ -817,12 +857,35 @@ class WorkflowSupervisor:
                 known_total = progress.get("total_chunks")
                 progress["completed_chunks"] = min(completed, known_total) if isinstance(known_total, int) else completed
 
+            if (
+                not heartbeat
+                and not force_record
+                and not _is_warning_progress_update(update)
+                and _progress_content_equal(previous_progress, progress)
+            ):
+                return
+
+            next_snapshot = json.loads(json.dumps(current))
             progress["heartbeat_at"] = now
+            next_snapshot["progress"] = progress
             next_snapshot["sequence"] += 1
             next_snapshot["timestamps"]["updated_at"] = now
             event = self._event(next_snapshot, "heartbeat" if heartbeat else "phase_progress", data={"phase": phase, "heartbeat": heartbeat})
             self.registry.save_snapshot(next_snapshot, event)
         await self._publish(event)
+
+
+_TRANSIENT_PROGRESS_KEYS = frozenset({"segment_error", "failed_segment_count", "warning", "warnings"})
+
+
+def _is_warning_progress_update(update: dict[str, Any]) -> bool:
+    return any(bool(update.get(key)) for key in _TRANSIENT_PROGRESS_KEYS)
+
+
+def _progress_content_equal(previous: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    left = {key: value for key, value in previous.items() if key != "heartbeat_at"}
+    right = {key: value for key, value in candidate.items() if key != "heartbeat_at"}
+    return left == right
 
 
 def build_spec(draft: dict[str, Any], *, workflow_id: str) -> dict[str, Any]:

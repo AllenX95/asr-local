@@ -2,7 +2,9 @@
 import { computed, reactive, watch } from 'vue';
 import { Save, Stethoscope, Trash2 } from '@lucide/vue';
 import { useAppStore } from '../../stores/appStore';
+import { useWorkflowStore } from '../../stores/workflowStore';
 import type { AsrCloudProfile, SummaryProfile } from '../../ipc/workerTypes';
+import { parseHotwordInput } from '../workflow/referenceHotwords';
 import {
   DEFAULT_SUMMARY_INPUT_TOKENS,
   DEFAULT_SUMMARY_OUTPUT_TOKENS,
@@ -12,6 +14,7 @@ import {
 } from '../../../electron/summaryModelLimits';
 
 const store = useAppStore();
+const workflowStore = useWorkflowStore();
 const cloudAsrEnabled = false;
 
 const modelDraft = reactive({
@@ -39,6 +42,11 @@ const asrProfileDraft = reactive<AsrCloudProfile>({
 const templateDraft = reactive({
   name: '',
   prompt: ''
+});
+
+const hotwordDraft = reactive({
+  profileName: '',
+  defaultHotwordsText: ''
 });
 
 watch(
@@ -108,6 +116,34 @@ watch(
   { immediate: true }
 );
 
+watch(
+  () => store.hotwordSettings,
+  (settings) => {
+    hotwordDraft.profileName = settings.profile_name || '';
+    hotwordDraft.defaultHotwordsText = (settings.default_hotwords || []).join('\n');
+  },
+  { immediate: true, deep: true }
+);
+
+const selectedHotwordProfile = computed(() =>
+  store.summaryProfiles.profiles.find((item) => item.name === hotwordDraft.profileName) ?? null
+);
+const defaultHotwordCount = computed(() => parseHotwordInput(hotwordDraft.defaultHotwordsText).length);
+
+function saveHotwordSettings(): void {
+  void store.saveHotwordSettings({
+    profile_name: hotwordDraft.profileName,
+    default_hotwords: parseHotwordInput(hotwordDraft.defaultHotwordsText)
+  });
+}
+
+async function checkRuntimeHealth(): Promise<void> {
+  await store.checkWorkerHealth();
+  if (!store.settings.healthError && !workflowStore.isReady) {
+    await workflowStore.retryStartup().catch(() => undefined);
+  }
+}
+
 const healthRows = computed(() =>
   Object.entries(store.settings.health || {}).map(([key, value]) => ({
     key,
@@ -122,7 +158,7 @@ const healthRows = computed(() =>
       <header class="panel-header">
         <div>
           <h1>设置</h1>
-          <p>模型路径、Python 检测、总结 API 和模板。</p>
+          <p>模型路径、Python 检测、热词提取、总结 API 和模板。</p>
         </div>
       </header>
 
@@ -162,7 +198,7 @@ const healthRows = computed(() =>
       <section class="settings-section">
         <header class="panel-header compact">
           <h2>Python Worker</h2>
-          <button type="button" :disabled="store.settings.checkingHealth" @click="store.checkWorkerHealth">
+          <button type="button" :disabled="store.settings.checkingHealth" @click="checkRuntimeHealth">
             <Stethoscope :size="16" />
             检测
           </button>
@@ -174,6 +210,48 @@ const healthRows = computed(() =>
           </template>
         </dl>
         <p v-if="store.settings.healthError" class="error-text">{{ store.settings.healthError }}</p>
+      </section>
+
+      <section class="settings-section">
+        <header class="panel-header compact">
+          <h2>热词提取配置</h2>
+          <button class="primary" type="button" @click="saveHotwordSettings">
+            <Save :size="16" />
+            保存
+          </button>
+        </header>
+        <label>
+          <span>默认热词提取 Profile</span>
+          <select v-model="hotwordDraft.profileName">
+            <option value="">自动选择（优先 MiMo，否则首个已配密钥 Profile）</option>
+            <option v-for="profile in store.summaryProfiles.profiles" :key="profile.name" :value="profile.name">
+              {{ profile.name }} · {{ profile.model }}
+            </option>
+          </select>
+          <small v-if="selectedHotwordProfile && selectedHotwordProfile.has_api_key === false" class="error-text">
+            该 Profile 尚未配置 API Key，请先在右侧“总结 Profile”中填写并保存密钥。
+          </small>
+          <small v-else-if="selectedHotwordProfile" class="field-hint">
+            当前指定：{{ selectedHotwordProfile.model }}（{{ selectedHotwordProfile.base_url }}）；思考型模型提取耗时可能略长于快速模型。
+          </small>
+          <small v-else-if="hotwordDraft.profileName" class="error-text">
+            已配置的 Profile “{{ hotwordDraft.profileName }}” 不存在，工作流将回退到自动选择。
+          </small>
+          <small v-else class="field-hint">
+            工作流页默认沿用此处设置，并支持单次任务临时切换；热词提取已聚焦专名与细分术语，减少 ASR 过偏置。
+          </small>
+        </label>
+        <label>
+          <span>全局常驻热词（每行一个）</span>
+          <textarea
+            v-model="hotwordDraft.defaultHotwordsText"
+            rows="4"
+            placeholder="例如：&#10;机构简称&#10;核心产品名"
+          />
+          <small class="field-hint">
+            {{ defaultHotwordCount }} 项（已去重）；提交转录任务时默认自动与当次热词合并去重。
+          </small>
+        </label>
       </section>
     </div>
 

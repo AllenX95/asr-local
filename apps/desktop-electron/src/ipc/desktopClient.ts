@@ -3,6 +3,7 @@ import type {
   AsrCloudProfile,
   AsrProfilesState,
   HistoryItem,
+  HotwordSettings,
   ModelsConfig,
   SavedFile,
   SummaryProfile,
@@ -107,5 +108,12 @@ export const api = {
     invokeDesktop<SummaryTemplate[]>('save_summary_template', { name, prompt }),
   deleteSummaryTemplate: (name: string) =>
     invokeDesktop<SummaryTemplate[]>('delete_summary_template', { name }),
+  loadHotwordSettings: () =>
+    invokeDesktop<HotwordSettings>('load_hotword_settings', undefined, () => ({
+      profile_name: '',
+      default_hotwords: []
+    })),
+  saveHotwordSettings: (settings: HotwordSettings) =>
+    invokeDesktop<HotwordSettings>('save_hotword_settings', { settings: { ...settings } }),
   listHistoryItems: (limit = 100) => invokeDesktop<HistoryItem[]>('list_history_items', { limit }, () => [])
 };

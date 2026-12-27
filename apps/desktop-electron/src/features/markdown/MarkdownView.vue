@@ -2,8 +2,9 @@
 import DOMPurify from 'dompurify';
 import MarkdownIt from 'markdown-it';
 import { Download, FolderOpen, Save, Sparkles } from '@lucide/vue';
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import MarkdownEditor from './MarkdownEditor.vue';
+import { createMarkdownPreviewScheduler } from './markdownEditorState';
 import { api } from '../../ipc/desktopClient';
 import type { WorkflowCatalogs, WorkflowSummaryProfile, WorkflowSummaryTemplate } from '../../ipc/workerTypes';
 import { useAppStore } from '../../stores/appStore';
@@ -33,7 +34,12 @@ const summaryGenerating = ref(false);
 const summaryError = ref('');
 const summaryOutboundScope = '转录文本和原有参考速记（如有）';
 const artifactSaving = ref(false);
-let previewTimer: number | undefined;
+const previewScheduler = createMarkdownPreviewScheduler({
+  initialDocumentKey: store.markdown.documentVersion,
+  onRender: (content) => {
+    previewSource.value = content;
+  }
+});
 
 const mode = computed(() => props.mode);
 const isTranscriptMode = computed(() => props.mode === 'transcript');
@@ -247,15 +253,22 @@ async function generateSummary(): Promise<void> {
 }
 
 watch(
-  () => store.markdown.content,
-  (value) => {
-    window.clearTimeout(previewTimer);
-    const delay = value.length > 2 * 1024 * 1024 ? 900 : 220;
-    previewTimer = window.setTimeout(() => {
-      previewSource.value = value;
-    }, delay);
+  () => store.markdown.documentVersion,
+  (documentVersion) => {
+    previewScheduler.reset(store.markdown.content, documentVersion);
   }
 );
+
+watch(
+  () => store.markdown.content,
+  (value) => {
+    previewScheduler.schedule(value, store.markdown.documentVersion);
+  }
+);
+
+onBeforeUnmount(() => {
+  previewScheduler.cancel();
+});
 
 const renderedHtml = computed(() =>
   DOMPurify.sanitize(renderer.render(previewSource.value), {
@@ -272,21 +285,21 @@ const renderedHtml = computed(() =>
         <p>{{ isTranscriptMode ? '查看转录稿，并从当前 transcript 旁路生成总结。' : '查看最终总结稿、编辑 Markdown 并保存本地版本。' }}</p>
       </div>
       <div class="toolbar">
-        <select v-model="selectedWorkflowId" :disabled="!artifactOptions.length" :title="`打开${artifactTitle}`" @change="openSelectedArtifact">
+        <select v-model="selectedWorkflowId" :disabled="!workflowStore.isReady || !artifactOptions.length" :title="workflowStore.isReady ? `打开${artifactTitle}` : '正在启动转录服务并核对目录权限'" @change="openSelectedArtifact">
           <option value="">选择要打开的{{ artifactTitle }}…</option>
           <option v-for="option in artifactOptions" :key="option.id" :value="option.id">
             {{ option.label }}
           </option>
         </select>
-        <button type="button" @click="openExternalFile">
+        <button type="button" :disabled="!workflowStore.isReady" @click="openExternalFile">
           <FolderOpen :size="17" />
           打开
         </button>
-        <button class="primary" type="button" :disabled="artifactSaving || !store.markdownDirty" @click="saveMarkdown">
+        <button class="primary" type="button" :disabled="!workflowStore.isReady || artifactSaving || !store.markdownDirty" @click="saveMarkdown">
           <Save :size="17" />
           {{ managedArtifactBinding ? (artifactSaving ? '保存版本中' : '保存为新版本') : '保存' }}
         </button>
-        <button type="button" :disabled="!store.markdown.path" @click="store.openPath(store.markdown.path)">
+        <button type="button" :disabled="!workflowStore.isReady || !store.markdown.path" @click="store.openPath(store.markdown.path)">
           <Download :size="17" />
           定位
         </button>
@@ -331,7 +344,7 @@ const renderedHtml = computed(() =>
       </div>
       <p v-if="summaryError" class="workflow-error">{{ summaryError }}</p>
       <div class="workflow-actions">
-        <button class="primary" type="button" :disabled="summaryGenerating || !canGenerateSummary || !selectedProfile || !selectedTemplate || !summaryPrivacyConfirmed" @click="generateSummary">
+        <button class="primary" type="button" :disabled="!workflowStore.isReady || summaryGenerating || !canGenerateSummary || !selectedProfile || !selectedTemplate || !summaryPrivacyConfirmed" @click="generateSummary">
           <Sparkles :size="15" />
           {{ summaryGenerating ? '提交中' : '生成总结' }}
         </button>
@@ -353,7 +366,11 @@ const renderedHtml = computed(() =>
 
     <div class="markdown-split">
       <div class="editor-pane">
-        <MarkdownEditor v-model="store.markdown.content" :large-mode="store.markdown.largeMode" />
+        <MarkdownEditor
+          v-model="store.markdown.content"
+          :document-key="store.markdown.documentVersion"
+          :large-mode="store.markdown.largeMode"
+        />
       </div>
       <article class="preview-pane markdown-body" v-html="renderedHtml" />
     </div>

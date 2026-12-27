@@ -2,8 +2,32 @@ import type { ReferenceHotwordExtractionResult } from '../../ipc/workerTypes'
 
 export const REFERENCE_HOTWORDS_MODEL = 'mimo-v2.6-flash'
 
-export function matchingReferenceHotwordProfiles<T extends { model: string }>(profiles: T[]): T[] {
-  return profiles.filter((profile) => profile.model === REFERENCE_HOTWORDS_MODEL)
+export function matchingReferenceHotwordProfiles<T extends { model: string; base_url?: string }>(profiles: T[]): T[] {
+  return profiles.filter((profile) => Boolean(profile.model?.trim()) && (profile.base_url === undefined || Boolean(profile.base_url.trim())))
+}
+
+export function preferredReferenceHotwordProfileName<
+  T extends { name: string; model: string; base_url?: string; auth_mode?: string },
+>(
+  profiles: T[],
+  configuredProfileName?: string | null,
+  selectedSummaryProfile?: T | null,
+): string {
+  const usable = matchingReferenceHotwordProfiles(profiles)
+  const configured = configuredProfileName?.trim()
+  if (configured) {
+    const matched = usable.find((profile) => profile.name.toLowerCase() === configured.toLowerCase())
+    if (matched) return matched.name
+  }
+  const preferredMimoBearer = usable.find((profile) => profile.model === REFERENCE_HOTWORDS_MODEL && profile.auth_mode === 'bearer')
+  if (preferredMimoBearer) return preferredMimoBearer.name
+  const preferredMimo = usable.find((profile) => profile.model === REFERENCE_HOTWORDS_MODEL)
+  if (preferredMimo) return preferredMimo.name
+  if (selectedSummaryProfile && usable.some((profile) => profile.name === selectedSummaryProfile.name)) {
+    return selectedSummaryProfile.name
+  }
+  const firstBearer = usable.find((profile) => profile.auth_mode === 'bearer')
+  return firstBearer?.name ?? usable[0]?.name ?? ''
 }
 
 export function preferredReferenceHotwordProfileId<T extends { id: string; model: string }>(
@@ -11,7 +35,10 @@ export function preferredReferenceHotwordProfileId<T extends { id: string; model
   selectedSummaryProfile: T | null,
 ): string {
   const matching = matchingReferenceHotwordProfiles(profiles)
+  const preferredMimo = matching.find((profile) => profile.model === REFERENCE_HOTWORDS_MODEL)
   if (selectedSummaryProfile?.model === REFERENCE_HOTWORDS_MODEL) return selectedSummaryProfile.id
+  if (preferredMimo) return preferredMimo.id
+  if (selectedSummaryProfile && matching.some((profile) => profile.id === selectedSummaryProfile.id)) return selectedSummaryProfile.id
   return matching[0]?.id ?? ''
 }
 
@@ -94,25 +121,25 @@ export function formatReferenceHotwordError(reason: unknown): string {
   const code = match?.[1]?.toLowerCase() ?? ''
   const messages: Record<string, string> = {
     reference_invalid: '所选文本文件无效，请重新选择。',
-    invalid_endpoint: 'MiMo Profile 的服务地址无效，请到设置中检查。',
-    profile_not_found: 'MiMo Profile 已变更，请刷新后重试。',
-    profile_ambiguous: '多个 MiMo Profile 共用相同标识，请在设置中重新创建其中一个后重试。',
-    profile_model_mismatch: `所选 Profile 的模型不是 ${REFERENCE_HOTWORDS_MODEL}。`,
-    credential_missing: 'MiMo Profile 未配置 API Key，请到设置中填写并保存。',
-    credential_unavailable: '无法读取 MiMo Profile 的 API Key，请到设置中重新保存。',
+    invalid_endpoint: '热词提取 Profile 的服务地址无效，请到设置中检查。',
+    profile_not_found: '热词提取 Profile 已变更，请刷新后重试。',
+    profile_ambiguous: '多个热词提取 Profile 共用相同标识与模型配置，请在设置中清理重复项后重试。',
+    profile_model_mismatch: '所选热词提取 Profile 的模型配置无效或已变更，请到设置中检查。',
+    credential_missing: '所选热词提取 Profile 未配置 API Key，请到设置中填写并保存。',
+    credential_unavailable: '无法读取所选热词提取 Profile 的 API Key，请到设置中重新保存。',
     busy: '当前已有热词提取请求，请稍后再试。',
     cancelled: '热词提取已取消。',
-    timeout: 'MiMo 请求超过 90 秒，未更改现有热词；请检查网络后重试。',
-    network_error: '无法连接 MiMo 服务，请检查网络和服务地址。',
-    http_400: 'MiMo 服务拒绝了请求（HTTP 400），请检查服务地址和模型配置。',
-    unauthorized: 'MiMo 服务认证失败，请检查 API Key。',
-    rate_limited: 'MiMo 服务当前请求过多，请稍后重试。',
-    provider_error: 'MiMo 服务暂时不可用，请稍后重试。',
-    response_too_large: 'MiMo 返回内容超过限制，现有热词未更改。',
-    invalid_response: 'MiMo 返回内容格式不正确，现有热词未更改。',
-    model_mismatch: 'MiMo 返回的模型标识与请求不一致，现有热词未更改。',
+    timeout: '热词提取请求超过 90 秒，未更改现有热词；请检查网络或切换响应更快的模型后重试。',
+    network_error: '无法连接热词提取服务，请检查网络和服务地址。',
+    http_400: '热词提取服务拒绝了请求（HTTP 400），请检查服务地址和模型配置。',
+    unauthorized: '热词提取服务认证失败，请检查 API Key。',
+    rate_limited: '热词提取服务当前请求过多，请稍后重试。',
+    provider_error: '热词提取服务暂时不可用，请稍后重试。',
+    response_too_large: '热词提取服务返回内容超过限制，现有热词未更改。',
+    invalid_response: '热词提取服务返回内容格式不正确，现有热词未更改。',
+    model_mismatch: '热词提取服务返回的模型标识与所选 Profile 不一致，现有热词未更改。',
   }
-  return messages[code] ?? '热词提取失败，现有热词未更改；请检查 MiMo Profile 后重试。'
+  return messages[code] ?? '热词提取失败，现有热词未更改；请检查热词提取 Profile 配置后重试。'
 }
 
 export interface ReferenceHotwordRequestIdentity {
@@ -120,6 +147,8 @@ export interface ReferenceHotwordRequestIdentity {
   referencePath: string
   profileId: string
   profileVersion: number
+  profileModel?: string
+  profileBaseUrl?: string
 }
 
 export function isSameReferenceHotwordRequest(
@@ -131,6 +160,8 @@ export function isSameReferenceHotwordRequest(
     && expected.referencePath === current.referencePath
     && expected.profileId === current.profileId
     && expected.profileVersion === current.profileVersion
+    && expected.profileModel === current.profileModel
+    && expected.profileBaseUrl === current.profileBaseUrl
 }
 
 export interface ReferenceHotwordBatchFailure {
@@ -148,6 +179,8 @@ export async function runReferenceHotwordBatch(options: {
   paths: readonly string[]
   profileId: string
   profileVersion: number
+  profileModel?: string
+  profileBaseUrl?: string
   createRequestId: () => string
   extract: (request: ReferenceHotwordRequestIdentity) => Promise<ReferenceHotwordExtractionResult>
   shouldContinue: () => boolean
@@ -164,6 +197,8 @@ export async function runReferenceHotwordBatch(options: {
       referencePath,
       profileId: options.profileId,
       profileVersion: options.profileVersion,
+      ...(options.profileModel !== undefined ? { profileModel: options.profileModel } : {}),
+      ...(options.profileBaseUrl !== undefined ? { profileBaseUrl: options.profileBaseUrl } : {}),
     }
     options.onStart(request, index, options.paths.length)
     try {

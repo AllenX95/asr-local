@@ -5,6 +5,7 @@ import type {
   AsrCloudProfile,
   AsrProfilesState,
   HistoryItem,
+  HotwordSettings,
   ModelsConfig,
   SummaryProfile,
   SummaryProfilesState,
@@ -21,13 +22,17 @@ interface AppState {
   statusDetail: string;
   error: string;
   workbench: { asrProfileName: string };
-  markdown: { path: string; content: string; savedContent: string; largeMode: boolean; search: string };
+  markdown: { path: string; content: string; savedContent: string; documentVersion: number; largeMode: boolean; search: string };
   summary: { selectedProfileName: string; selectedTemplateName: string; prompt: string };
   settings: { models: ModelsConfig | null; health: Record<string, unknown> | null; healthError: string; checkingHealth: boolean };
   asrProfiles: AsrProfilesState;
   summaryProfiles: SummaryProfilesState;
   summaryTemplates: SummaryTemplate[];
+  hotwordSettings: HotwordSettings;
   history: HistoryItem[];
+  historyLoading: boolean;
+  historyLoaded: boolean;
+  historyError: string;
 }
 
 export const useAppStore = defineStore('app', {
@@ -36,17 +41,21 @@ export const useAppStore = defineStore('app', {
     initialized: false,
     initializing: false,
     appInfo: null,
-    statusTitle: '准备就绪',
-    statusDetail: '选择音频文件后开始本地工作流。',
+    statusTitle: '正在启动转录服务',
+    statusDetail: '正在启动 Python Runtime 并核对任务目录权限…',
     error: '',
     workbench: { asrProfileName: '' },
-    markdown: { path: '', content: '', savedContent: '', largeMode: false, search: '' },
+    markdown: { path: '', content: '', savedContent: '', documentVersion: 0, largeMode: false, search: '' },
     summary: { selectedProfileName: '', selectedTemplateName: '', prompt: '' },
     settings: { models: null, health: null, healthError: '', checkingHealth: false },
     asrProfiles: { profiles: [], last_profile: null },
     summaryProfiles: { profiles: [], last_profile: null },
     summaryTemplates: [],
-    history: []
+    hotwordSettings: { profile_name: '', default_hotwords: [] },
+    history: [],
+    historyLoading: true,
+    historyLoaded: false,
+    historyError: ''
   }),
   getters: {
     markdownDirty: (state) => state.markdown.content !== state.markdown.savedContent
@@ -63,13 +72,13 @@ export const useAppStore = defineStore('app', {
           this.refreshAsrProfiles(),
           this.refreshSummaryProfiles(),
           this.refreshSummaryTemplates(),
+          this.refreshHotwordSettings(),
           this.refreshHistory()
         ]);
         const failures = results
           .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
           .map((result) => String(result.reason));
         if (failures.length) this.setError('部分初始化数据加载失败', failures.join('\n'));
-        void this.refreshRuntimeHealth();
       } catch (error) {
         this.setError('应用初始化失败', error);
       } finally {
@@ -88,15 +97,21 @@ export const useAppStore = defineStore('app', {
     async loadMarkdownPath(filePath: string, activateView = true, view: 'transcript' | 'summary' = 'summary') {
       try {
         const file = await api.readTextFile(filePath);
-        this.setMarkdown(file.path, file.content, true);
+        this.setMarkdown(file.path, file.content, true, { resetHistory: true });
         if (activateView) this.activeView = view;
       } catch (error) { this.setError('Markdown 打开失败', error); }
     },
-    setMarkdown(filePath: string, content: string, markSaved = false) {
+    setMarkdown(
+      filePath: string,
+      content: string,
+      markSaved = false,
+      options: { resetHistory?: boolean } = {}
+    ) {
       this.markdown.path = filePath;
       this.markdown.content = content;
       this.markdown.largeMode = content.length >= 2 * 1024 * 1024;
       if (markSaved) this.markdown.savedContent = content;
+      if (options.resetHistory) this.markdown.documentVersion += 1;
     },
     async saveMarkdown() {
       if (!this.markdown.path.trim()) { this.setError('缺少保存路径', '请先填写 Markdown 保存路径。'); return; }
@@ -110,6 +125,10 @@ export const useAppStore = defineStore('app', {
     },
 
     async refreshModels() { this.settings.models = await api.loadModelsConfig(); },
+    syncRuntimeHealth(health: Record<string, unknown> | null, error = '') {
+      this.settings.health = health;
+      this.settings.healthError = error;
+    },
     async refreshRuntimeHealth() {
       try {
         this.settings.health = await api.workerHealthCheck();
@@ -131,6 +150,9 @@ export const useAppStore = defineStore('app', {
     async refreshSummaryTemplates() {
       this.summaryTemplates = await api.loadSummaryTemplates();
       this.applyTemplate(this.summaryTemplates[0]?.name || '');
+    },
+    async refreshHotwordSettings() {
+      this.hotwordSettings = await api.loadHotwordSettings();
     },
     applyTemplate(name: string) {
       this.summary.selectedTemplateName = name;
@@ -164,6 +186,17 @@ export const useAppStore = defineStore('app', {
       try { this.summaryTemplates = await api.deleteSummaryTemplate(name); this.applyTemplate(this.summaryTemplates[0]?.name || ''); }
       catch (error) { this.setError('总结模板删除失败', error); }
     },
+    async saveHotwordSettings(settings: HotwordSettings) {
+      try {
+        this.hotwordSettings = await api.saveHotwordSettings(settings);
+        const detail = this.hotwordSettings.profile_name
+          ? `默认 Profile：${this.hotwordSettings.profile_name}；常驻热词 ${this.hotwordSettings.default_hotwords.length} 项`
+          : `默认 Profile：自动选择；常驻热词 ${this.hotwordSettings.default_hotwords.length} 项`;
+        this.setStatus('热词提取配置已保存', detail);
+      } catch (error) {
+        this.setError('热词提取配置保存失败', error);
+      }
+    },
     async checkWorkerHealth() {
       this.settings.checkingHealth = true;
       this.settings.healthError = '';
@@ -171,7 +204,19 @@ export const useAppStore = defineStore('app', {
       catch (error) { this.settings.health = null; this.settings.healthError = String(error); this.setError('Runtime 检测失败', error); }
       finally { this.settings.checkingHealth = false; }
     },
-    async refreshHistory() { this.history = await api.listHistoryItems(100); },
+    async refreshHistory() {
+      this.historyLoading = true;
+      this.historyError = '';
+      try {
+        this.history = await api.listHistoryItems(100);
+        this.historyLoaded = true;
+      } catch (error) {
+        this.historyError = String(error);
+        throw error;
+      } finally {
+        this.historyLoading = false;
+      }
+    },
     async openPath(filePath: string) { try { await api.openPath(filePath); } catch (error) { this.setError('打开路径失败', error); } }
   }
 });

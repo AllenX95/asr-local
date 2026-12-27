@@ -203,4 +203,32 @@ describe('WorkflowRuntimeClient cold start single-flight', () => {
     expect(spawn).toHaveBeenCalledTimes(2)
     expect(statuses.at(-1)).toBe('ready')
   })
+
+  it('immediately terminates Python without waiting for runtime.shutdown when quitting during startup handshake', async () => {
+    const child = makeFakeChild()
+    vi.mocked(spawn).mockReturnValue(child)
+    const client = new WorkflowRuntimeClient('E:/asr-local')
+    const statuses: string[] = []
+    client.on('runtime-status', (status: { state: string }) => statuses.push(status.state))
+
+    const pendingStartup = client.request('workflow.list', {})
+    await Promise.resolve()
+    expect(messages(child).map((message) => message.method)).toEqual(['runtime.hello'])
+    expect(client.getRuntimeStatus()?.state).toBe('starting')
+
+    // User closes the app before Python finishes preloading / replying to runtime.hello
+    const shutdown = client.shutdown()
+    expect(child.kill).toHaveBeenCalled()
+    expect(messages(child).map((message) => message.method)).toEqual(['runtime.hello'])
+
+    child.emit('exit', null, 'SIGTERM')
+    await shutdown
+    await expect(pendingStartup).rejects.toThrow(/stopped|exited/i)
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    expect(spawn).toHaveBeenCalledTimes(1)
+    expect(statuses).not.toContain('unavailable')
+    expect(statuses).not.toContain('error')
+    expect(statuses.at(-1)).toBe('stopped')
+  })
 })

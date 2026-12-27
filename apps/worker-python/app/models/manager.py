@@ -211,20 +211,23 @@ class ModelManager:
 
     def close_qwen_model(self) -> None:
         model = self._qwen_model
+        if model is None:
+            return
         self._qwen_model = None
         release_gpu_resources(model, torch_module=self._torch, label="qwen")
 
     def close_pyannote_pipeline(self) -> None:
         pipeline = self._pyannote_pipeline
+        if pipeline is None:
+            return
         self._pyannote_pipeline = None
         with self._gate_context():
-            if pipeline is not None:
-                try:
-                    move_to = getattr(pipeline, "to", None)
-                    if callable(move_to):
-                        move_to(self.torch.device("cpu"))
-                except Exception:
-                    LOGGER.debug("failed to move Pyannote pipeline to CPU during cleanup", exc_info=True)
+            try:
+                move_to = getattr(pipeline, "to", None)
+                if callable(move_to):
+                    move_to(self.torch.device("cpu"))
+            except Exception:
+                LOGGER.debug("failed to move Pyannote pipeline to CPU during cleanup", exc_info=True)
             release_gpu_resources(pipeline, torch_module=self._torch, label="pyannote")
 
     def close_local_models(self) -> None:

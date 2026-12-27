@@ -139,6 +139,41 @@ class AudioNormalizationTests(unittest.TestCase):
 
         self.assertTrue(executable.is_file())
 
+    def test_read_normalized_stream_reads_float32_directly_and_is_bit_exact(self) -> None:
+        import wave
+        import numpy as np
+        import soundfile as sf
+        from app.audio import TARGET_SR, _read_normalized_stream
+
+        all_pcm16 = np.arange(-32768, 32768, dtype="<i2")
+        with tempfile.TemporaryDirectory() as raw_directory:
+            wav_path = Path(raw_directory) / "all-pcm16.wav"
+            with wave.open(str(wav_path), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(TARGET_SR)
+                handle.writeframes(all_pcm16.tobytes())
+
+            observed_dtypes: list[object] = []
+
+            class _SpySoundFile:
+                @staticmethod
+                def read(path, *args, **kwargs):
+                    observed_dtypes.append(kwargs.get("dtype"))
+                    return sf.read(path, *args, **kwargs)
+
+            stream = _read_normalized_stream(_SpySoundFile, wav_path, "Mixed")
+            baseline_f64, baseline_sr = sf.read(wav_path, always_2d=False)
+            baseline_f32 = np.asarray(baseline_f64, dtype=np.float32)
+
+        self.assertEqual(observed_dtypes, ["float32"])
+        self.assertEqual(stream.sample_rate, TARGET_SR)
+        self.assertEqual(baseline_sr, TARGET_SR)
+        self.assertEqual(stream.audio.dtype, np.float32)
+        self.assertEqual(stream.audio.ndim, 1)
+        self.assertEqual(len(stream.audio), 65_536)
+        self.assertTrue(np.array_equal(stream.audio, baseline_f32))
+
 
 if __name__ == "__main__":
     unittest.main()

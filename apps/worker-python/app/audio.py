@@ -179,7 +179,7 @@ def _run_ffmpeg(command: list[str], source_path: Path, output_paths: list[Path])
 
 
 def _read_normalized_stream(sf, wav_path: Path, label: str) -> NormalizedAudioStream:
-    audio, sample_rate = sf.read(wav_path, always_2d=False)
+    audio, sample_rate = sf.read(wav_path, dtype="float32", always_2d=False)
     audio = _ensure_float32_mono(audio)
     if sample_rate != TARGET_SR:
         raise RuntimeError(

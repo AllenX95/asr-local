@@ -10,11 +10,11 @@ import { resolveRuntimePaths } from './runtimePaths.js'
 import { createSessionLogger } from './sessionLogger.js'
 import { buildSecretProvideParams, buildSecretRejectParams } from './credentialGrant.js'
 import { loadOutputPathGrants, saveOutputPathGrants, workflowArtifactPaths, workflowOutputRoot } from './outputPathGrants.js'
+import { StartupAccessGate } from './startupAccessGate.js'
 import { canonicalizeAccessPath, isPathWithinRoots } from './pathAccess.js'
 import { withReferenceHotwordFailureLogging, type ReferenceHotwordFailureContext } from './referenceHotwordDiagnostics.js'
 import {
   extractReferenceHotwords,
-  REFERENCE_HOTWORDS_MODEL,
   ReferenceHotwordError,
   resolveTrustedReferenceHotwordProfile,
 } from './referenceHotwords.js'
@@ -39,6 +39,7 @@ const selectedOutputRoots = new Set<string>()
 const persistentOutputRoots = new Set<string>()
 const managedArtifactPaths = new Set<string>()
 const outputPathGrantsFile = path.join(userDataDir, 'output-path-grants.json')
+const startupGate = new StartupAccessGate<unknown>()
 let activeReferenceHotwordExtraction: { requestId: string; controller: AbortController } | null = null
 
 function grantPath(target: string): string { const resolved = canonicalizeAccessPath(target); grantedPaths.add(resolved); return resolved }
@@ -105,9 +106,21 @@ function requireHotwordRequestId(args: Record<string, unknown>): string {
   return requestId
 }
 
+function listStartupWorkflowsOptions() {
+  return {
+    fetcher: () => runtime.request('workflow.list', { statuses: [], cursor: null, limit: 100 }),
+    onReconciled: async (result: unknown) => {
+      await replaceOutputRootsFromSnapshots(Array.isArray((result as { items?: unknown }).items) ? (result as { items: unknown[] }).items : [])
+    },
+    onError: (error: unknown) => {
+      logger.error('Workflow path authorization reconciliation failed', { message: String(error) })
+    },
+  }
+}
+
 async function invoke(command: string, args: Record<string, unknown>): Promise<unknown> {
   switch (command) {
-    case 'get_app_info': return { project_root: projectRoot, outputs_dir: outputsDir, legacy_desktop_dir: desktopDir, worker_dir: workerDir, contract_version: 'workflow-contract-v2', logs: { directory: paths.logsDir, desktop_log_path: logger.paths.main, worker_log_path: logger.paths.worker, stdio_log_path: logger.paths.main } }
+    case 'get_app_info': return { project_root: projectRoot, outputs_dir: outputsDir, legacy_desktop_dir: desktopDir, worker_dir: workerDir, contract_version: 'workflow-contract-v2', runtime_status: runtime.getRuntimeStatus(), logs: { directory: paths.logsDir, desktop_log_path: logger.paths.main, worker_log_path: logger.paths.worker, stdio_log_path: logger.paths.main } }
     case 'select_audio_file': {
       const result = await dialog.showOpenDialog(mainWindow!, {
         properties: ['openFile'],
@@ -135,14 +148,17 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
       return result.canceled || !result.filePaths[0] ? null : grantOutputRoot(result.filePaths[0])
     }
     case 'read_text_file': {
+      startupGate.assertReady('read_text_file')
       const filePath = assertAllowedPath(requireString(args, 'path')); const info = await stat(filePath); return { path: filePath, content: await readFile(filePath, 'utf8'), size_bytes: info.size, modified_ms: info.mtimeMs }
     }
     case 'save_text_file': {
+      startupGate.assertReady('save_text_file')
       const filePath = assertAllowedPath(requireString(args, 'path')); const content = requireString(args, 'content')
       if (managedArtifactPaths.has(filePath)) throw new Error('MANAGED_ARTIFACT_IMMUTABLE: save a staged file and register a revision')
       await mkdir(path.dirname(filePath), { recursive: true }); await writeFile(filePath, content, 'utf8'); const info = await stat(filePath); return { path: filePath, size_bytes: info.size, modified_ms: info.mtimeMs }
     }
     case 'open_path': {
+      startupGate.assertReady('open_path')
       const target = assertAllowedPath(requireString(args, 'path')); if (!existsSync(target)) throw new Error(`path does not exist: ${target}`)
       if (statSync(target).isFile()) shell.showItemInFolder(target)
       else { const error = await shell.openPath(target); if (error) throw new Error(error) }
@@ -159,6 +175,8 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
     case 'load_summary_templates': return host.loadTemplates()
     case 'save_summary_template': return host.saveTemplate(requireString(args, 'name'), requireString(args, 'prompt'))
     case 'delete_summary_template': return host.deleteTemplate(requireString(args, 'name'))
+    case 'load_hotword_settings': return host.loadHotwordSettings()
+    case 'save_hotword_settings': return host.saveHotwordSettings((args.settings ?? args) as Record<string, unknown>)
     case 'cancel_reference_hotwords': {
       const requestId = requireHotwordRequestId(args)
       if (!activeReferenceHotwordExtraction || activeReferenceHotwordExtraction.requestId !== requestId) {
@@ -190,17 +208,22 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
           diagnostic.referenceSizeBytes = reference.size_bytes
           diagnostic.stage = 'profile'
           const profileId = requireString(args, 'profileId')
+          const profileModel = typeof args.profileModel === 'string' ? args.profileModel.trim() : undefined
+          const profileBaseUrl = typeof args.profileBaseUrl === 'string' ? args.profileBaseUrl.trim() : undefined
+          if (profileModel) diagnostic.model = profileModel
           const profiles = await host.loadProfiles('summary')
           const trustedProfile = resolveTrustedReferenceHotwordProfile(
             profiles.profiles,
             profileId,
             args.profileVersion,
+            { model: profileModel, baseUrl: profileBaseUrl },
           )
+          diagnostic.model = trustedProfile.model
           let apiKey: string
           diagnostic.stage = 'credential'
           try {
             apiKey = await host.secretForProfile('summary', trustedProfile.id, trustedProfile.version, {
-              model: REFERENCE_HOTWORDS_MODEL, baseUrl: trustedProfile.baseUrl,
+              model: trustedProfile.model, baseUrl: trustedProfile.baseUrl,
             })
           } catch {
             throw new ReferenceHotwordError('credential_unavailable')
@@ -209,6 +232,7 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
           return await extractReferenceHotwords({
             baseUrl: trustedProfile.baseUrl,
             apiKey,
+            model: trustedProfile.model,
             document: reference,
             signal: controller.signal,
           })
@@ -223,6 +247,7 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
     case 'workflow_v2_catalogs': return host.catalogs()
     case 'workflow_v2_prompt_preview': return runtime.request('prompt.preview', args.input as Record<string, unknown>)
     case 'workflow_v2_submit': {
+      startupGate.assertReady('workflow_v2_submit')
       const draft = structuredClone(args.draft as Record<string, any>)
       assertAllowedPath(String(draft.source?.path ?? ''))
       assertAllowedPath(String(draft.output?.directory ?? ''))
@@ -236,6 +261,7 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
       return retainWorkflowResult(result)
     }
     case 'workflow_v2_resummarize': {
+      startupGate.assertReady('workflow_v2_resummarize')
       const requestedSummary = structuredClone(args.summary as Record<string, any>)
       if (Object.prototype.hasOwnProperty.call(requestedSummary, 'reference_document')) {
         requestedSummary.reference_document = await freezeReferenceDocumentRequest(requestedSummary.reference_document, assertGrantedPath)
@@ -254,9 +280,11 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
       return retainWorkflowResult(result)
     }
     case 'workflow_v2_list': {
-      const result = await runtime.request('workflow.list', { statuses: args.statuses ?? [], cursor: null, limit: 100 })
-      await replaceOutputRootsFromSnapshots(Array.isArray((result as { items?: unknown }).items) ? (result as { items: unknown[] }).items : [])
-      return result
+      const statuses = Array.isArray(args.statuses) ? args.statuses : []
+      if (statuses.length === 0) {
+        return startupGate.consumeOrFetchList(listStartupWorkflowsOptions())
+      }
+      return runtime.request('workflow.list', { statuses, cursor: null, limit: 100 })
     }
     case 'workflow_v2_get': return retainWorkflowResult(await runtime.request('workflow.get', { workflow_id: requireString(args, 'workflowId'), timeline_limit: args.timelineLimit ?? 200 }))
     case 'workflow_v2_clear': {
@@ -267,7 +295,10 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
     }
     case 'workflow_v2_control': return retainWorkflowResult(await runtime.request('workflow.control', { workflow_id: requireString(args, 'workflowId'), expected_attempt_id: requireString(args, 'expectedAttemptId'), action: requireString(args, 'action') }, requireString(args, 'operationId')))
     case 'workflow_v2_retry': return retainWorkflowResult(await runtime.request('workflow.retry', { workflow_id: requireString(args, 'workflowId'), expected_attempt_id: requireString(args, 'expectedAttemptId'), expected_sequence: args.expectedSequence, from_stage: requireString(args, 'fromStage'), input_artifact_id: args.inputArtifactId ?? null }, requireString(args, 'operationId')))
-    case 'workflow_v2_register_revision': return retainWorkflowResult(await runtime.request('artifact.register_revision', args.params as Record<string, unknown>, requireString(args, 'operationId')))
+    case 'workflow_v2_register_revision': {
+      startupGate.assertReady('workflow_v2_register_revision')
+      return retainWorkflowResult(await runtime.request('artifact.register_revision', args.params as Record<string, unknown>, requireString(args, 'operationId')))
+    }
     case 'workflow_v2_shutdown': await runtime.shutdown(); return { state: 'stopped', active_workflow_ids: [] }
     default: throw new Error(`Unsupported desktop command: ${command}`)
   }
@@ -287,14 +318,9 @@ async function createWindow(): Promise<void> {
       await copyFile(source, target)
     }
   }
-  try {
-    const result = await runtime.request('workflow.list', { statuses: [], cursor: null, limit: 100 })
-    await replaceOutputRootsFromSnapshots(Array.isArray((result as { items?: unknown }).items) ? (result as { items: unknown[] }).items : [])
-  } catch (error) {
-    logger.error('Workflow path authorization reconciliation failed', { message: String(error) })
-  }
+  const startupStartedAt = Date.now()
   mainWindow = new BrowserWindow({
-    width: 1360, height: 900, minWidth: 1100, minHeight: 720, show: false,
+    width: 1360, height: 900, minWidth: 1100, minHeight: 720, show: false, backgroundColor: '#f4f5f2',
     webPreferences: { preload: path.join(appDir, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   })
   mainWindow.on('closed', () => {
@@ -302,16 +328,39 @@ async function createWindow(): Promise<void> {
     activeReferenceHotwordExtraction = null
     mainWindow = null
   })
-  const resetRendererZoom = () => mainWindow?.webContents.setZoomFactor(1)
-  mainWindow.webContents.on('did-finish-load', resetRendererZoom)
+  const resetRendererZoom = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.setZoomFactor(1)
+  }
+  mainWindow.webContents.on('did-finish-load', () => {
+    resetRendererZoom()
+    const currentStatus = runtime.getRuntimeStatus()
+    if (currentStatus && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(RUNTIME_STATUS_EVENT_CHANNEL, currentStatus)
+    }
+  })
   resetRendererZoom()
-  mainWindow.maximize()
-  mainWindow.once('ready-to-show', () => mainWindow?.show())
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    mainWindow.maximize()
+    mainWindow.show()
+    logger.info('Main window ready to show', { elapsedMs: Date.now() - startupStartedAt })
+  })
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   mainWindow.webContents.on('will-navigate', (event, url) => {
     const rendererUrl = process.env.ELECTRON_RENDERER_URL
     if (rendererUrl ? !url.startsWith(rendererUrl) : !url.startsWith('file:')) event.preventDefault()
   })
+  // Start Python runtime and path-grant reconciliation in the background while
+  // the protected window renders immediately. Renderer's initial workflow.list
+  // reuses this single-flight task instead of starting a second bootstrap flow.
+  void startupGate.runStartupReconciliation(listStartupWorkflowsOptions())
+    .then(() => {
+      logger.info('Workflow runtime and path grants ready', { elapsedMs: Date.now() - startupStartedAt })
+    })
+    .catch(() => {
+      // Failure is already logged by listStartupWorkflowsOptions().onError and
+      // surfaced to the renderer through runtime-status / workflow_v2_list.
+    })
   const rendererUrl = process.env.ELECTRON_RENDERER_URL
   if (rendererUrl) await mainWindow.loadURL(rendererUrl)
   else await mainWindow.loadFile(path.join(desktopDir, 'dist', 'index.html'))
@@ -325,7 +374,7 @@ ipcMain.handle(DESKTOP_INVOKE_CHANNEL, async (event, command: unknown, args: unk
 })
 
 runtime.on('workflow-event', (payload: any) => {
-  mainWindow?.webContents.send(WORKFLOW_EVENT_CHANNEL, payload)
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(WORKFLOW_EVENT_CHANNEL, payload)
   if (payload?.type !== 'credentials_required' || !payload?.data) return
   void host.credentialGrant(payload.data)
     .then(({ secret }) => runtime.request('secret.provide', buildSecretProvideParams(payload, secret)))
@@ -349,8 +398,8 @@ runtime.on('workflow-event', (payload: any) => {
     })
 })
 runtime.on('protocol-error', (error) => { logger.error('Workflow protocol error', { message: String(error) }); console.error(error) })
-runtime.on('error', (error) => { logger.error('Workflow runtime error', { message: String(error) }); console.error(error) })
-runtime.on('unavailable', (detail) => logger.error('Workflow runtime unavailable', detail))
+runtime.on('error', (error) => { startupGate.invalidateInitialCache(); logger.error('Workflow runtime error', { message: String(error) }); console.error(error) })
+runtime.on('unavailable', (detail) => { startupGate.invalidateInitialCache(); logger.error('Workflow runtime unavailable', detail) })
 runtime.on('runtime-status', (status) => {
   logger.info('Workflow runtime status', status)
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(RUNTIME_STATUS_EVENT_CHANNEL, status)
