@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import Future, as_completed
 from pathlib import Path
 import json
 import os
@@ -25,8 +26,10 @@ from app.pipeline.segment_types import AsrBatchItem, BatchItemIdentity, Diarizat
 from app.pipeline.pyannote_provider import PyannoteDiarizationProvider
 from app.runtime.gpu_batch_scheduler import (
     BatchCancelledError,
+    BatchIdentityRoutingError,
     DuplicateBatchIdentityError,
     RuntimeKeyMismatchError,
+    SchedulerClosedError,
 )
 from app.schemas import SpeakerSegment, TaskSpec, TranscriptSegment
 
@@ -38,6 +41,13 @@ MAX_SEGMENT_MS = 30_000
 # hard safety ceiling.  The latter is configured in ModelManager so a future
 # scheduler can raise the operational size without rebuilding the model.
 ASR_SEGMENT_BATCH_SIZE = 4
+# Candidate window size for subsequent local CUDA batches when routed through
+# the shared GPU dispatcher.  The first window stays at ``batch_size`` in
+# original order to preserve time-to-first-progress; later windows group by
+# 5s bucket (ordered by first appearance to unblock contiguous progress) and
+# sort descending within each bucket so the dispatcher packs more segments per
+# model call without changing dispatcher budgets or fairness.
+ASR_CUDA_CANDIDATE_WINDOW_SIZE = 16
 DEFAULT_JOB_RETENTION_DAYS = 14
 DEFAULT_JOB_RETENTION_COUNT = 100
 KEEP_NORMALIZED_WAV_ENV = "ASR_LOCAL_KEEP_NORMALIZED_WAV"
@@ -622,6 +632,33 @@ def normalize_speaker_segments(
     ]
 
 
+def _iter_segment_windows(
+    segment_count: int,
+    *,
+    batch_size: int,
+    candidate_window_size: int | None,
+) -> list[tuple[int, int, bool]]:
+    if segment_count <= 0:
+        return []
+    effective_batch = max(1, int(batch_size))
+    if (
+        candidate_window_size is None
+        or effective_batch <= 1
+        or int(candidate_window_size) <= effective_batch
+    ):
+        return [
+            (start, min(start + effective_batch, segment_count), False)
+            for start in range(0, segment_count, effective_batch)
+        ]
+
+    effective_window = int(candidate_window_size)
+    first_end = min(effective_batch, segment_count)
+    windows: list[tuple[int, int, bool]] = [(0, first_end, False)]
+    for start in range(first_end, segment_count, effective_window):
+        windows.append((start, min(start + effective_window, segment_count), True))
+    return windows
+
+
 def transcribe_segments(
     task: TaskSpec,
     audio,
@@ -680,27 +717,39 @@ def transcribe_segments(
                 dispatcher_batch_size,
             ),
         )
+    uses_shared_gpu_dispatcher = task.asr_backend != "cloud" and batch_executor is not None
+    candidate_window_size = (
+        ASR_CUDA_CANDIDATE_WINDOW_SIZE
+        if uses_shared_gpu_dispatcher and batch_size > 1
+        else batch_size
+    )
     LOGGER.info(
-        "starting ASR transcription | job_id=%s | asr_backend=%s | asr_profile=%s | segment_count=%s | batch_size=%s | language=%s | context_chars=%s | terms=%s",
+        "starting ASR transcription | job_id=%s | asr_backend=%s | asr_profile=%s | segment_count=%s | batch_size=%s | candidate_window_size=%s | language=%s | context_chars=%s | terms=%s",
         task.job_id,
         task.asr_backend,
         task.asr_profile_name or "",
         len(speaker_segments),
         batch_size,
+        candidate_window_size,
         language,
         len(context),
         len(task.terms),
     )
     output: list[TranscriptSegment] = []
     chunk_origins: dict[int, int] = {}
+    windows = _iter_segment_windows(
+        len(speaker_segments),
+        batch_size=batch_size,
+        candidate_window_size=(
+            candidate_window_size if uses_shared_gpu_dispatcher and batch_size > 1 else None
+        ),
+    )
 
-    for batch_start in range(0, len(speaker_segments), batch_size):
-        batch_segments = speaker_segments[
-            batch_start : batch_start + batch_size
-        ]
+    for batch_start, batch_end, sort_by_duration in windows:
+        batch_segments = speaker_segments[batch_start:batch_end]
         batch_processed_ms = batch_segments[-1].end_ms if batch_segments else 0
         batch_progress = 0.36 + (
-            0.48 * min(batch_start + len(batch_segments), len(speaker_segments))
+            0.48 * min(batch_end, len(speaker_segments))
             / max(len(speaker_segments), 1)
         )
         check_job_control(
@@ -727,70 +776,20 @@ def transcribe_segments(
 
         failure_reasons: dict[int, BaseException] = {}
         batch_error: BaseException | None = None
-        try:
-            if task.asr_backend == "cloud":
-                transcriptions = transcribe_cloud_audio_batch(
-                    client=cloud_client,
-                    batch_inputs=batch_inputs,
-                    sample_rate=sample_rate,
-                    context=context,
-                    language=language,
-                    job_id=task.job_id,
-                )
-            else:
-                transcriptions = transcribe_audio_batch(
-                    model=model,
-                    batch_inputs=batch_inputs,
-                    sample_rate=sample_rate,
-                    context=context,
-                    language=language,
-                    job_id=task.job_id,
-                    failures=failure_reasons,
-                    clear_cache=getattr(manager, "clear_cuda_cache", None),
-                    batch_executor=batch_executor,
-                    workflow_id=workflow_id or task.job_id,
-                    attempt_id=attempt_id or "attempt-unknown",
-                    runtime_key=_runtime_key_for(manager, batch_executor),
-                )
-        except (
-            BatchAttemptCancelled,
-            BatchOutcomeFatalError,
-            DuplicateBatchIdentityError,
-            RuntimeKeyMismatchError,
-        ):
-            # A dedicated user cancellation must bypass warning placeholders;
-            # runtime identity mismatches must also fail the workflow clearly.
-            raise
-        except Exception as caught:
-            LOGGER.exception(
-                "ASR segment batch failed; continuing with warning placeholders | job_id=%s | batch_start=%s | batch_size=%s",
-                task.job_id,
-                batch_start,
-                len(batch_inputs),
-            )
-            batch_error = caught
-
-        if batch_error is not None:
-            transcriptions = {}
-            detached_failure = detach_exception(batch_error)
-            failure_reasons = {
-                segment_index: detached_failure
-                for segment_index, _segment, _audio_chunk in batch_inputs
-            }
-        check_job_control(
-            task,
-            job_dir,
-            emit=emit,
-            progress=batch_progress,
-            total_ms=total_ms,
-            processed_ms=batch_processed_ms,
-        )
-
+        completed_stream: dict[int, tuple[object | None, BaseException | None]] = {}
+        next_emit_pos = 0
         failed_segment_count = 0
-        for segment_index, segment, audio_chunk in batch_inputs:
-            transcription_missing = segment_index not in transcriptions
-            transcription = transcriptions.get(segment_index)
-            failure_reason = failure_reasons.get(segment_index)
+
+        def emit_segment_result(
+            segment_index: int,
+            segment: SpeakerSegment,
+            audio_chunk: object,
+            *,
+            transcription_missing: bool,
+            transcription: object | None,
+            failure_reason: BaseException | None,
+        ) -> None:
+            nonlocal failed_segment_count
             if transcription_missing or transcription is None or failure_reason is not None:
                 failed_segment_count += 1
                 if failure_reason is None:
@@ -842,7 +841,8 @@ def transcribe_segments(
                         "segment_error": warning_code,
                     },
                 )
-                continue
+                return
+
             text = (getattr(transcription, "text", "") or "").strip()
             detected_language = getattr(transcription, "language", None)
             expanded_segments = (
@@ -906,6 +906,116 @@ def transcribe_segments(
                 },
             )
 
+        def on_segment_complete(
+            completed_index: int,
+            transcription: object | None,
+            failure_reason: BaseException | None,
+        ) -> None:
+            nonlocal next_emit_pos
+            completed_stream[completed_index] = (transcription, failure_reason)
+            while next_emit_pos < len(batch_inputs):
+                seg_idx, seg, chunk = batch_inputs[next_emit_pos]
+                if seg_idx not in completed_stream:
+                    break
+                seg_result, seg_failure = completed_stream.pop(seg_idx)
+                emit_segment_result(
+                    seg_idx,
+                    seg,
+                    chunk,
+                    transcription_missing=False,
+                    transcription=seg_result,
+                    failure_reason=seg_failure,
+                )
+                next_emit_pos += 1
+
+        try:
+            if task.asr_backend == "cloud":
+                transcriptions = transcribe_cloud_audio_batch(
+                    client=cloud_client,
+                    batch_inputs=batch_inputs,
+                    sample_rate=sample_rate,
+                    context=context,
+                    language=language,
+                    job_id=task.job_id,
+                )
+            else:
+                batch_kwargs = {
+                    "model": model,
+                    "batch_inputs": batch_inputs,
+                    "sample_rate": sample_rate,
+                    "context": context,
+                    "language": language,
+                    "job_id": task.job_id,
+                    "failures": failure_reasons,
+                    "clear_cache": getattr(manager, "clear_cuda_cache", None),
+                    "batch_executor": batch_executor,
+                    "workflow_id": workflow_id or task.job_id,
+                    "attempt_id": attempt_id or "attempt-unknown",
+                    "runtime_key": _runtime_key_for(manager, batch_executor),
+                }
+                if batch_executor is not None:
+                    batch_kwargs["sort_by_duration"] = sort_by_duration
+                    batch_kwargs["on_item_complete"] = on_segment_complete
+                transcriptions = transcribe_audio_batch(**batch_kwargs)
+        except (
+            BatchAttemptCancelled,
+            BatchOutcomeFatalError,
+            BatchIdentityRoutingError,
+            DuplicateBatchIdentityError,
+            RuntimeKeyMismatchError,
+            SchedulerClosedError,
+        ):
+            # Dedicated user cancellation, dispatcher shutdown, and runtime/
+            # identity errors must bypass warning placeholders and surface clearly.
+            raise
+        except Exception as caught:
+            LOGGER.exception(
+                "ASR segment batch failed; continuing with warning placeholders | job_id=%s | batch_start=%s | batch_size=%s",
+                task.job_id,
+                batch_start,
+                len(batch_inputs),
+            )
+            batch_error = caught
+
+        if batch_error is not None:
+            transcriptions = {}
+            detached_failure = detach_exception(batch_error)
+            failure_reasons = {
+                segment_index: detached_failure
+                for segment_index, _segment, _audio_chunk in batch_inputs[next_emit_pos:]
+            }
+        check_job_control(
+            task,
+            job_dir,
+            emit=emit,
+            progress=batch_progress,
+            total_ms=total_ms,
+            processed_ms=batch_processed_ms,
+        )
+
+        while next_emit_pos < len(batch_inputs):
+            segment_index, segment, audio_chunk = batch_inputs[next_emit_pos]
+            next_emit_pos += 1
+            if segment_index in completed_stream:
+                seg_result, seg_failure = completed_stream.pop(segment_index)
+                emit_segment_result(
+                    segment_index,
+                    segment,
+                    audio_chunk,
+                    transcription_missing=False,
+                    transcription=seg_result,
+                    failure_reason=seg_failure,
+                )
+                continue
+            emit_segment_result(
+                segment_index,
+                segment,
+                audio_chunk,
+                transcription_missing=segment_index not in transcriptions,
+                transcription=transcriptions.get(segment_index),
+                failure_reason=failure_reasons.get(segment_index),
+            )
+
         if failed_segment_count:
             _emit(
                 emit,
@@ -920,6 +1030,8 @@ def transcribe_segments(
                     "failed_segment_count": failed_segment_count,
                 },
             )
+        completed_stream.clear()
+        batch_inputs.clear()
 
     # Model responses and recursive retries can complete out of order.  The
     # source segment boundaries are authoritative, so make the final contract
@@ -980,80 +1092,158 @@ def transcribe_audio_batch(
     workflow_id: str | None = None,
     attempt_id: str | None = None,
     runtime_key=None,
+    sort_by_duration: bool = False,
+    on_item_complete=None,
 ) -> dict[int, object]:
     failure_map = failures if failures is not None else {}
     result_map: dict[int, object] = {}
+    empty_indices: list[int] = []
     non_empty_inputs: list[tuple[int, object]] = []
     for segment_index, _segment, audio_chunk in batch_inputs:
         if _audio_chunk_is_empty(audio_chunk):
             failure_map[segment_index] = ValueError("ASR input audio is empty")
             result_map[segment_index] = None
+            empty_indices.append(segment_index)
         else:
             non_empty_inputs.append((segment_index, audio_chunk))
 
     if not non_empty_inputs:
+        if on_item_complete is not None:
+            for segment_index in empty_indices:
+                on_item_complete(segment_index, None, failure_map[segment_index])
         return result_map
 
     if batch_executor is not None:
         if not workflow_id or not attempt_id:
             raise ValueError("GPU batch execution requires workflow_id and attempt_id")
         segment_by_index = {index: segment for index, segment, _audio in batch_inputs}
-        items = [
-            AsrBatchItem(
-                identity=BatchItemIdentity(
-                    workflow_id=workflow_id,
-                    attempt_id=attempt_id,
-                    segment_id=segment_by_index[segment_index].segment_id,
-                    ordinal=max(0, int(segment_index) - 1),
+        item_pairs: list[tuple[int, AsrBatchItem]] = [
+            (
+                segment_index,
+                AsrBatchItem(
+                    identity=BatchItemIdentity(
+                        workflow_id=workflow_id,
+                        attempt_id=attempt_id,
+                        segment_id=segment_by_index[segment_index].segment_id,
+                        ordinal=max(0, int(segment_index) - 1),
+                    ),
+                    audio=audio_chunk,
+                    sample_rate=sample_rate,
+                    context=context,
+                    language=language,
+                    duration_ms=max(0, int(round(len(audio_chunk) * 1000 / sample_rate))),
+                    runtime_key=runtime_key,
                 ),
-                audio=audio_chunk,
-                sample_rate=sample_rate,
-                context=context,
-                language=language,
-                duration_ms=max(0, int(round(len(audio_chunk) * 1000 / sample_rate))),
-                runtime_key=runtime_key,
             )
             for segment_index, audio_chunk in non_empty_inputs
         ]
+        if sort_by_duration and len(item_pairs) > 1:
+            bucket_ms = max(1, int(getattr(batch_executor, "length_bucket_ms", 5_000)))
+            bucket_first_pos: dict[int, int] = {}
+            for pos, (_segment_index, item) in enumerate(item_pairs):
+                bucket = int(item.duration_ms or 0) // bucket_ms
+                bucket_first_pos.setdefault(bucket, pos)
+            # Order length buckets by first appearance in the window so leading
+            # timeline segments unblock contiguous progress streaming early;
+            # within each bucket sort stably descending by padded duration so
+            # remainder batches keep the shortest tail segments.
+            item_pairs.sort(
+                key=lambda pair: (
+                    bucket_first_pos[int(pair[1].duration_ms or 0) // bucket_ms],
+                    -int(pair[1].duration_ms or 0),
+                )
+            )
+        items = [item for _segment_index, item in item_pairs]
         LOGGER.debug(
-            "submitting ASR batch to shared GPU dispatcher | job_id=%s | attempt_id=%s | batch_size=%s",
+            "submitting ASR batch to shared GPU dispatcher | job_id=%s | attempt_id=%s | window_items=%s | sorted=%s",
             workflow_id,
             attempt_id,
             len(items),
+            sort_by_duration,
         )
+        expected_by_future: dict[Future[Outcome], AsrBatchItem] = {}
+        expected_identities: dict[BatchItemIdentity, int] = {
+            item.identity: segment_index for segment_index, item in item_pairs
+        }
+        seen_identities: set[BatchItemIdentity] = set()
         try:
-            futures = batch_executor.submit_attempt(items)
+            futures = list(batch_executor.submit_attempt(items))
+            if len(futures) != len(items):
+                raise BatchOutcomeFatalError(
+                    f"GPU dispatcher returned {len(futures)} future(s) for {len(items)} item(s)"
+                )
             for item, future in zip(items, futures):
-                outcome = future.result()
-                if not isinstance(outcome, Outcome):
-                    failure_map[item.identity.ordinal + 1] = RuntimeError(
-                        "GPU dispatcher returned an invalid outcome"
+                if future in expected_by_future:
+                    raise BatchOutcomeFatalError(
+                        f"GPU dispatcher returned duplicate future for {item.identity!r}"
                     )
-                    result_map[item.identity.ordinal + 1] = None
-                    continue
-                segment_index = item.identity.ordinal + 1
+                expected_by_future[future] = item
+            if on_item_complete is not None:
+                for segment_index in empty_indices:
+                    on_item_complete(segment_index, None, failure_map[segment_index])
+            for future in as_completed(expected_by_future):
+                expected_item = expected_by_future[future]
+                try:
+                    outcome = future.result()
+                except BatchCancelledError as exc:
+                    raise BatchAttemptCancelled(
+                        f"ASR attempt cancelled: {expected_item.identity.attempt_id}"
+                    ) from exc
+                if not isinstance(outcome, Outcome):
+                    raise BatchOutcomeFatalError(
+                        f"GPU dispatcher returned invalid outcome for {expected_item.identity!r}"
+                    )
+                outcome_identity = outcome.identity
+                if (
+                    outcome_identity != expected_item.identity
+                    or outcome_identity not in expected_identities
+                ):
+                    raise BatchOutcomeFatalError(
+                        "GPU dispatcher returned mismatched outcome identity: "
+                        f"expected={expected_item.identity!r}, actual={outcome_identity!r}"
+                    )
+                if outcome_identity in seen_identities:
+                    raise BatchOutcomeFatalError(
+                        f"GPU dispatcher returned duplicate outcome identity: {outcome_identity!r}"
+                    )
+                seen_identities.add(outcome_identity)
+                segment_index = expected_identities[outcome_identity]
                 if outcome.cancelled or isinstance(outcome.error, BatchCancelledError):
                     raise BatchAttemptCancelled(
-                        f"ASR attempt cancelled: {item.identity.attempt_id}"
+                        f"ASR attempt cancelled: {outcome_identity.attempt_id}"
                     )
                 if outcome.error is not None:
                     if outcome.discarded:
                         raise BatchOutcomeFatalError(
                             f"ASR dispatcher discarded item fatally: {outcome.error}"
                         ) from outcome.error
-                    failure_map[segment_index] = detach_exception(outcome.error)
+                    detached_error = detach_exception(outcome.error)
+                    failure_map[segment_index] = detached_error
                     result_map[segment_index] = None
+                    if on_item_complete is not None:
+                        on_item_complete(segment_index, None, detached_error)
                 elif outcome.discarded:
                     raise BatchOutcomeFatalError(
                         "ASR dispatcher discarded item without a cancellation reason"
                     )
                 else:
                     result_map[segment_index] = outcome.result
+                    if on_item_complete is not None:
+                        on_item_complete(segment_index, outcome.result, None)
+            if len(seen_identities) != len(expected_identities):
+                missing = len(expected_identities) - len(seen_identities)
+                raise BatchOutcomeFatalError(
+                    f"GPU dispatcher omitted {missing} expected outcome(s)"
+                )
             return result_map
         finally:
             # The dispatcher owns model lifetime.  This path only releases
             # references held by this task's request list.
+            item_pairs.clear()
             items.clear()
+            expected_by_future.clear()
+            expected_identities.clear()
+            seen_identities.clear()
 
     LOGGER.debug(
         "transcribing ASR batch | job_id=%s | batch_size=%s",

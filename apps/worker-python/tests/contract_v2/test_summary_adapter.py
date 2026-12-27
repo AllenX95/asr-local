@@ -1802,42 +1802,42 @@ Q: 创始人甲成宇负责项目。
         for rule in required_rules:
             self.assertIn(rule, SYSTEM_RULES)
 
-    def test_bundled_first_meeting_template_is_catalog_v12_without_diligence_or_action_sections(self) -> None:
+    def test_bundled_first_meeting_template_is_catalog_v13_without_diligence_or_action_sections(self) -> None:
         config_path = Path(__file__).resolve().parents[4] / "config" / "summary_templates.toml"
         with config_path.open("rb") as handle:
             catalog = tomllib.load(handle)
-        self.assertEqual(catalog["catalog_version"], 18)
+        self.assertEqual(catalog["catalog_version"], 19)
         first_meeting = next(item for item in catalog["templates"] if item["name"] == "首次交流模板")
-        self.assertEqual(first_meeting["version"], 12)
+        self.assertEqual(first_meeting["version"], 13)
         self.assertIn("## 一、公司概览", first_meeting["prompt"])
         self.assertIn("## 十、待核实事项", first_meeting["prompt"])
         self.assertNotIn("## 十、待核实与后续尽调问题", first_meeting["prompt"])
         self.assertNotIn("## 十一、明确的后续行动", first_meeting["prompt"])
         self.assertNotIn("安排后续尽调", first_meeting["prompt"])
-        self.assertIn("公司自己的未来计划、目标、承诺及其条件", first_meeting["prompt"])
+        self.assertIn("公司自己的未来计划、目标、承诺及其实现条件", first_meeting["prompt"])
         self.assertIn("不扩展成新的尽调问题或行动建议", first_meeting["prompt"])
-        self.assertIn("后文不反复写“公司称/管理层表示”", first_meeting["prompt"])
+        self.assertIn("后文严禁逐条重复“公司称/管理层表示/公司自述”", first_meeting["prompt"])
         self.assertIn("不能把投资人判断写成公司事实", first_meeting["prompt"])
         self.assertIn("将有实质价值的问答、澄清、否定性回答和限定条件归入对应章节", first_meeting["prompt"])
-        self.assertIn("未正面回答或证据不足的重要内容进入“待核实事项”", first_meeting["prompt"])
+        self.assertIn("明确区分融资金额与估值", first_meeting["prompt"])
+        self.assertIn("毛利构成与折旧/费用口径", first_meeting["prompt"])
+        self.assertIn("可比公司与估值对标锚点", first_meeting["prompt"])
         self.assertNotIn("详细 Q&A", first_meeting["prompt"])
         self.assertNotIn("完整 Q&A", first_meeting["prompt"])
         self.assertNotIn("### Q1", first_meeting["prompt"])
-        self.assertIn("## 证据来源与双源互校规则", first_meeting["prompt"])
-        self.assertIn("不存在无条件全局优先级", first_meeting["prompt"])
-        self.assertIn("同一实体或概念", first_meeting["prompt"])
-        self.assertIn("仅凭读音相似不得合并不同人物", first_meeting["prompt"])
-        self.assertIn("不得写成录音或转录稿已证实", first_meeting["prompt"])
-        self.assertIn("不把意向、推测或讨论改写为已发生事实", first_meeting["prompt"])
+        self.assertNotIn("## 证据来源与双源互校规则", first_meeting["prompt"])
+        self.assertIn("严格遵循系统的证据边界、双源互校与 ASR 纠偏规则", first_meeting["prompt"])
+        self.assertIn("正文一至八节严禁反复用括号并列", first_meeting["prompt"])
+        self.assertIn("不在正文句尾零散标注“待核实/待确认”", first_meeting["prompt"])
         self.assertIn("不得为了控制篇幅删除可能影响重要判断的", first_meeting["prompt"])
-        self.assertIn("仅汇总可能影响重要判断、且无法依据本次材料解决", first_meeting["prompt"])
+        self.assertIn("仅集中汇总 **3—8 条**真正可能影响重要判断", first_meeting["prompt"])
         self.assertNotIn("口径不清或互相冲突时原样注明", first_meeting["prompt"])
         self.assertNotIn("不得为了控制篇幅删除风险、矛盾、数字口径或未正面回答之处", first_meeting["prompt"])
         self.assertNotIn("列出转写歧义、数字口径不清、前后矛盾、未正面回答、缺少证据的重要陈述", first_meeting["prompt"])
         self.assertNotIn("出现冲突时并列保留，不自行裁决", first_meeting["prompt"])
         self.assertNotIn("## 材料冲突登记", first_meeting["prompt"])
         self.assertNotIn("轮次｜金额/估值｜已发生动作｜尚未发生动作｜计划日期", first_meeting["prompt"])
-        production_prompt = first_meeting["prompt"] + "\n" + SYSTEM_RULES
+        production_prompt = first_meeting["prompt"] + "\n" + SYSTEM_RULES + "\n" + MUTUAL_CHECK_SYSTEM_RULES
         for forbidden in ("第三轮", "前两轮", "8月底", "50万元", "4180", "郭成宇", "郭春雨", "中原海运", "中远海运", "引峰资本", "隐峰资本"):
             self.assertNotIn(forbidden, production_prompt)
 
@@ -1845,25 +1845,38 @@ Q: 创始人甲成宇负责项目。
         config_path = Path(__file__).resolve().parents[4] / "config" / "summary_templates.toml"
         with config_path.open("rb") as handle:
             catalog = tomllib.load(handle)
-        self.assertEqual(catalog["catalog_version"], 18)
+        self.assertEqual(catalog["catalog_version"], 19)
         expected_versions = {
-            "summary-template-team-interview": 15,
-            "summary-template-customer-interview": 10,
-            "summary-template-general": 10,
-            "summary-template-first-meeting": 12,
+            "summary-template-team-interview": 16,
+            "summary-template-customer-interview": 11,
+            "summary-template-general": 11,
+            "summary-template-first-meeting": 13,
         }
+        for system_rule in (
+            "不存在无条件全局优先级",
+            "## Terms",
+            "录音事实仅以 `## Transcript Body` 为准",
+            "仅凭读音相似不得合并不同人物",
+            "热词过偏识别",
+            "中文数字口吃连读",
+            "严禁仅凭读音相近套用高频大众品牌或跨行业熟词猜测",
+            "不在正文句尾零散写“待核实/待确认”",
+            "挖空正文中的核心实体",
+            "不得写成录音或转录稿已证实",
+            "不把意向、推测或讨论改写为已发生事实",
+            "纯寒暄与背景铺垫",
+            "仅裁剪提问方的背景铺垫，不能整段删除",
+        ):
+            self.assertIn(system_rule, MUTUAL_CHECK_SYSTEM_RULES)
+
         by_id = {item["id"]: item for item in catalog["templates"]}
         for template_id, version in expected_versions.items():
             prompt = by_id[template_id]["prompt"]
             self.assertEqual(by_id[template_id]["version"], version)
-            self.assertIn("## 证据来源与双源互校规则", prompt)
-            self.assertIn("不存在无条件全局优先级", prompt)
-            self.assertIn("仅凭读音相似不得合并不同人物", prompt)
-            self.assertIn("不得写成录音或转录稿已证实", prompt)
-            self.assertIn("不把意向、推测或讨论改写为已发生事实", prompt)
-            self.assertIn("仅在公司访谈/路演等场景", prompt)
-            self.assertIn("已统一说明来源的公司自述不逐条重复归因", prompt)
-            self.assertIn("投资人纯观点/建议且公司无实质回应、会议未采纳的应省略", prompt)
+            self.assertNotIn("## 证据来源与双源互校规则", prompt)
+            self.assertIn("严格遵循系统的证据边界、双源互校与 ASR 纠偏规则", prompt)
+            self.assertIn("## 排版与 Markdown 强调", prompt)
+            self.assertIn("**加粗**", prompt)
             self.assertNotIn("以转录稿为主要依据", prompt)
             self.assertNotIn("参考速记可能不完整或有误，不是金标准", prompt)
             mechanical_rules = (
@@ -1899,38 +1912,28 @@ Q: 创始人甲成宇负责项目。
         self.assertIn("**现场追问：**", team_prompt)
         self.assertNotIn("**后续建议追问：**", team_prompt)
         self.assertNotIn("**主题小结：**", team_prompt)
-        self.assertIn("提问者的接话、复述或未完成句，以及受访者主动说出的信息，不反向生成问题", team_prompt)
-        self.assertIn("不生成后续建议追问或主题小结", team_prompt)
-        self.assertIn("现场追问”按上下文中的语义依赖判断", team_prompt)
+        self.assertNotIn("证据锚点表", team_prompt)
+        self.assertNotIn("问题意图表", team_prompt)
+        self.assertIn("严禁回答内重复归因", team_prompt)
+        self.assertIn("严禁挖空正文核心履历实体", team_prompt)
+        self.assertIn("动态识别 **5—10 个**核心大类主题", team_prompt)
         self.assertIn("没有真实现场追问时省略整个“现场追问”小节", team_prompt)
-        self.assertIn("存在可靠时间锚点时，可以在原词后用括号补充绝对年份", team_prompt)
         self.assertIn("今年（2026年）", team_prompt)
         self.assertIn("明年（2027年）", team_prompt)
-        self.assertIn("可采用 `generated_at` 或文件名日期作为默认锚点", team_prompt)
-        self.assertIn("主题只是组织相关问题的分类容器，不代表整个主题只能有一个主问题", team_prompt)
-        self.assertIn("每个独立回答目标必须在所属主题下单列一组 Q&A", team_prompt)
-        self.assertIn("不得把多个相距较远的独立问题合成一个 Q", team_prompt)
+        self.assertIn("可采用 `generated_at` 或文件名日期作为默认访谈时间锚点", team_prompt)
+        self.assertIn("每个独立问答内首次出现或易混淆处", team_prompt)
         self.assertIn("受访者主动补充", team_prompt)
-        self.assertIn("证据锚点表", team_prompt)
-        self.assertIn("问题意图表", team_prompt)
-        self.assertIn("对象、指标、时间/阶段、决策/目的和因果角度", team_prompt)
-        self.assertIn("先照录、后整理", team_prompt)
-        self.assertIn("可将 `generated_at` 或文件名日期作为默认访谈时间锚点", team_prompt)
         self.assertIn("百分之十、十几个点", team_prompt)
         self.assertIn("具体比例待核实", team_prompt)
         self.assertIn("如果删去上一回答，这个问题是否仍有清楚、独立的回答目标", team_prompt)
         self.assertIn("若是，则它是新的主 Q&A", team_prompt)
         self.assertIn("仅有时间相邻、同属大主题或使用“那/所以”等连接词都不足以构成现场追问", team_prompt)
         self.assertIn("无法确定时优先列为新的主 Q&A", team_prompt)
-        self.assertIn("受访者连续陈述的新信息列为“受访者主动补充”", team_prompt)
-        self.assertIn("最后按主题复核问答层级和事实", team_prompt)
-        self.assertIn("口语范围和限定词须按原意保留", team_prompt)
-        self.assertIn("材料未说明估值是投前还是投后", team_prompt)
+        self.assertIn("口语范围词", team_prompt)
         self.assertIn("不得臆测身份、职务或职责", team_prompt)
         self.assertIn("本文是访谈后的客观记录", team_prompt)
-        self.assertIn("不要输出“后续建议追问”或“主题小结”", team_prompt)
-        self.assertIn("跨主题待核实事项不重复主题内已经清楚标注的事实", team_prompt)
-        self.assertIn("同一主题通常可以出现多组并列主 Q&A", team_prompt)
+        self.assertIn("不输出“后续建议追问”或“主题小结”", team_prompt)
+        self.assertIn("同一主题通常包含多组并列主 Q&A", team_prompt)
         self.assertIn("#### 问答：{该独立问题的简短描述}", team_prompt)
         self.assertIn("按实际数量继续重复问答单元", team_prompt)
         self.assertIn("未来采用订阅还是项目制", team_prompt)
@@ -1939,9 +1942,10 @@ Q: 创始人甲成宇负责项目。
         general_prompt = by_id["summary-template-general"]["prompt"]
         self.assertIn("动态识别主题", general_prompt)
         self.assertIn("## 二、主题纪要", general_prompt)
-        self.assertIn("根据本次交流实际内容生成 3—8 个主题", general_prompt)
+        self.assertIn("动态生成 **4—10 个**主题", general_prompt)
         self.assertIn("不因主题数量不足拒绝生成", general_prompt)
-        self.assertIn("将有价值的问答、澄清、否定性回答、限制条件和依据直接归入对应主题", general_prompt)
+        self.assertIn("严禁将公司自身的业务里程碑、营收目标、产品路线图或融资时间表写成后续行动", general_prompt)
+        self.assertIn("无论公司交流、投后沟通还是专家访谈", general_prompt)
         self.assertIn("根据实际信息量提炼若干条", general_prompt)
         self.assertNotIn("严格写 3 条", general_prompt)
 
@@ -2116,9 +2120,9 @@ Q: 创始人甲成宇负责项目。
 
         asyncio.run(scenario())
 
-    def test_real_v12_first_meeting_is_prompt_only_for_old_output_constraints(self) -> None:
+    def test_real_v13_first_meeting_is_prompt_only_for_old_output_constraints(self) -> None:
         template = bundled_first_meeting_template()
-        self.assertEqual(template["version"], 12)
+        self.assertEqual(template["version"], 13)
         transcript = "公司于2024年成立。创始人甲成宇负责项目，融资额为100万元。"
         reference = "创始人甲春雨负责项目。"
         draft = """# 纪要
@@ -2590,6 +2594,64 @@ Q: 创始人甲成宇负责项目。
         name = "notes.md"
         expected = _estimate_tokens(_system_prompt(summary["template"]["prompt_snapshot"])) + _estimate_tokens(_user_prompt(transcript, reference, name))
         self.assertEqual(_estimate_prompt_tokens(summary, transcript, reference, name), expected)
+
+    def test_strip_transcript_terms_section_removes_header_terms_only(self) -> None:
+        from app.summary.openai_compatible import _strip_transcript_terms_section
+
+        exported = (
+            "---\nsource_file: meeting.wav\n---\n\n"
+            "# Transcript\n\n"
+            "## Task Info\n\n"
+            "- Source file: `meeting.wav`\n\n"
+            "## Context\n\n"
+            "客户交流\n\n"
+            "## Terms\n\n"
+            "- U Michigan\n"
+            "- 超过70%\n\n"
+            "## Transcript Body\n\n"
+            "- [00:00:00 - 00:00:05] Speaker 1: 我们讨论了 ## Terms 里面的架构。\n"
+        )
+        cleaned = _strip_transcript_terms_section(exported)
+        self.assertNotIn("## Terms\n\n- U Michigan", cleaned)
+        self.assertNotIn("- 超过70%", cleaned)
+        self.assertIn("## Task Info", cleaned)
+        self.assertIn("## Context\n\n客户交流\n\n## Transcript Body", cleaned)
+        self.assertIn("我们讨论了 ## Terms 里面的架构。", cleaned)
+
+        # Plain non-transcript inputs without Transcript Body / Task Info remain untouched.
+        raw_text = "## Terms\n\n- custom\n"
+        self.assertEqual(_strip_transcript_terms_section(raw_text), raw_text)
+
+    def test_summarize_strips_terms_header_before_provider_request_and_budgeting(self) -> None:
+        calls: list[dict] = []
+
+        def request(_url, payload, _headers):
+            calls.append(payload)
+            return "summary"
+
+        terms_noise = "\n".join(f"- 热词噪声{index}" for index in range(120))
+        exported = (
+            "# Transcript\n\n"
+            "## Task Info\n\n"
+            "- Source file: `demo.wav`\n\n"
+            "## Context\n\n"
+            "项目背景\n\n"
+            "## Terms\n\n"
+            f"{terms_noise}\n\n"
+            "## Transcript Body\n\n"
+            "- [00:00:00 - 00:00:05] Speaker 1: 核心讨论内容。\n"
+        )
+
+        async def scenario() -> None:
+            adapter = OpenAICompatibleSummaryGenerator(request_fn=request)
+            await adapter.summarize(spec("single_pass", budget=1000), {"text": exported}, "att_terms_001")
+
+        asyncio.run(scenario())
+        user_content = calls[0]["messages"][1]["content"]
+        self.assertNotIn("热词噪声0", user_content)
+        self.assertNotIn("## Terms", user_content)
+        self.assertIn("## Context\n\n项目背景\n\n## Transcript Body", user_content)
+        self.assertIn("核心讨论内容。", user_content)
 
 
 if __name__ == "__main__":

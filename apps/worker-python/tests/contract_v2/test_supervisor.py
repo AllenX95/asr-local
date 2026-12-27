@@ -987,6 +987,249 @@ class SupervisorTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_progress_burst_from_worker_thread_preserves_order_and_deduplicates_identical_updates(self) -> None:
+        import threading
+
+        class BurstThreadTranscriber:
+            async def transcribe(self, spec: dict, attempt_id: str, *, progress=None) -> dict:
+                del spec, attempt_id
+
+                def worker() -> None:
+                    assert progress is not None
+                    for idx in (1, 2, 2, 3, 4, 4):
+                        progress(
+                            {
+                                "phase": "transcribing",
+                                "detail": "正在按分块执行语音识别",
+                                "progress": 0.36 + 0.12 * idx,
+                                "processed_ms": idx * 10_000,
+                                "total_ms": 40_000,
+                                "current_segment_index": idx,
+                                "segment_count": 4,
+                            }
+                        )
+                    # Warning update at same chunk index must still be preserved
+                    progress(
+                        {
+                            "phase": "transcribing",
+                            "detail": "正在按分块执行语音识别",
+                            "progress": 0.84,
+                            "processed_ms": 40_000,
+                            "total_ms": 40_000,
+                            "current_segment_index": 4,
+                            "segment_count": 4,
+                            "segment_error": "ASR_SEGMENT_FAILED",
+                        }
+                    )
+                    # Follow-up ordinary duplicate after warning must not inherit segment_error
+                    progress(
+                        {
+                            "phase": "transcribing",
+                            "detail": "正在按分块执行语音识别",
+                            "progress": 0.84,
+                            "processed_ms": 40_000,
+                            "total_ms": 40_000,
+                            "current_segment_index": 4,
+                            "segment_count": 4,
+                        }
+                    )
+                    # Phase switch must always be preserved
+                    progress(
+                        {
+                            "phase": "formatting_transcript",
+                            "detail": "正在整理转录结果",
+                            "progress": 0.95,
+                        }
+                    )
+
+                thread = threading.Thread(target=worker)
+                thread.start()
+                await asyncio.to_thread(thread.join)
+                return {"kind": "transcript_markdown", "path": "", "text": "ordered transcript"}
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root / "source.wav"
+                source.write_bytes(b"audio")
+                draft = make_draft(source, "ordered-progress")
+                draft["output"]["directory"] = str(root / "outputs")
+                registry = WorkflowRegistry(root / "registry.sqlite3")
+                events: list[dict] = []
+                supervisor = WorkflowSupervisor(
+                    registry,
+                    transcriber=BurstThreadTranscriber(),
+                    summary_generator=FakeSummaryGenerator(),
+                    event_sink=events.append,
+                    heartbeat_interval_seconds=60.0,
+                )
+                submitted = await supervisor.submit(draft, operation_id="op_ordered_progress")
+                workflow_id = submitted["snapshot"]["workflow_id"]
+                await supervisor._queue.join()
+                timeline = registry.timeline(workflow_id, limit=200)
+                phase_events = [item for item in timeline if item["type"] == "phase_progress"]
+                sequences = [item["sequence"] for item in timeline]
+                self.assertEqual(sequences, list(range(1, len(timeline) + 1)))
+
+                # Expect: chunks 1, 2, 3, 4 (deduped duplicates), warning at 4, then phase switch
+                transcribing_chunks = [
+                    item["state"]["progress"]["completed_chunks"]
+                    for item in phase_events
+                    if item["state"]["progress"].get("phase") == "transcribing"
+                ]
+                self.assertEqual(transcribing_chunks, [1, 2, 3, 4, 4])
+                self.assertEqual(
+                    phase_events[-1]["state"]["progress"].get("phase"),
+                    "formatting_transcript",
+                )
+                self.assertEqual(timeline[-1]["type"], "completed")
+                await supervisor.shutdown(interrupt=False)
+                registry.close()
+
+        asyncio.run(scenario())
+
+    def test_late_progress_from_cancelled_or_previous_attempt_cannot_overwrite_state(self) -> None:
+        class LateCallbackTranscriber:
+            def __init__(self, *, fail_first: bool) -> None:
+                self.fail_first = fail_first
+                self.attempt_callbacks: list = []
+                self.first_started = asyncio.Event()
+                self.first_release = asyncio.Event()
+                self.second_started = asyncio.Event()
+                self.second_release = asyncio.Event()
+                self.calls = 0
+
+            async def transcribe(self, spec: dict, attempt_id: str, *, progress=None) -> dict:
+                del spec, attempt_id
+                self.calls += 1
+                self.attempt_callbacks.append(progress)
+                if self.calls == 1:
+                    self.first_started.set()
+                    await self.first_release.wait()
+                    if self.fail_first:
+                        raise RuntimeError("transient transcription failure")
+                    return {"kind": "transcript_markdown", "path": "", "text": "stale"}
+                if progress:
+                    progress(
+                        {
+                            "phase": "transcribing",
+                            "detail": "attempt 2 chunk 1",
+                            "progress": 0.5,
+                            "current_segment_index": 1,
+                            "segment_count": 4,
+                        }
+                    )
+                self.second_started.set()
+                await self.second_release.wait()
+                return {"kind": "transcript_markdown", "path": "", "text": "fresh"}
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root / "source.wav"
+                source.write_bytes(b"audio")
+                registry = WorkflowRegistry(root / "registry.sqlite3")
+                cancel_transcriber = LateCallbackTranscriber(fail_first=False)
+                supervisor = WorkflowSupervisor(
+                    registry,
+                    transcriber=cancel_transcriber,
+                    summary_generator=FakeSummaryGenerator(),
+                    heartbeat_interval_seconds=60.0,
+                )
+                try:
+                    # 1) Late callback after cancellation cannot write into cancelled workflow
+                    cancel_draft = make_draft(source, "late-cancel")
+                    cancel_draft["output"]["directory"] = str(root / "outputs")
+                    submitted_cancel = await supervisor.submit(cancel_draft, operation_id="op_late_cancel_submit")
+                    cancel_id = submitted_cancel["snapshot"]["workflow_id"]
+                    await asyncio.wait_for(cancel_transcriber.first_started.wait(), timeout=2)
+                    running_cancel = await supervisor.get(cancel_id)
+                    await supervisor.control(
+                        {"workflow_id": cancel_id, "expected_attempt_id": running_cancel["attempt"]["attempt_id"], "action": "cancel"},
+                        operation_id="op_late_cancel",
+                    )
+                    cancel_transcriber.first_release.set()
+                    await supervisor._queue.join()
+                    cancelled = await supervisor.get(cancel_id)
+                    self.assertEqual(cancelled["status"], "cancelled")
+                    cancel_seq = cancelled["sequence"]
+                    cancel_transcriber.attempt_callbacks[0](
+                        {
+                            "phase": "transcribing",
+                            "detail": "stale cancelled callback",
+                            "progress": 0.99,
+                            "current_segment_index": 4,
+                            "segment_count": 4,
+                        }
+                    )
+                    await asyncio.sleep(0.03)
+                    after_cancel_late = await supervisor.get(cancel_id)
+                    self.assertEqual(after_cancel_late["status"], "cancelled")
+                    self.assertEqual(after_cancel_late["sequence"], cancel_seq)
+                finally:
+                    await supervisor.shutdown(interrupt=False)
+                    registry.close()
+
+                # 2) Late callback from failed attempt #1 cannot write into retried attempt #2
+                retry_registry = WorkflowRegistry(root / "retry-registry.sqlite3")
+                retry_transcriber = LateCallbackTranscriber(fail_first=True)
+                retry_supervisor = WorkflowSupervisor(
+                    retry_registry,
+                    transcriber=retry_transcriber,
+                    summary_generator=FakeSummaryGenerator(),
+                    heartbeat_interval_seconds=60.0,
+                )
+                try:
+                    retry_draft = make_draft(source, "late-retry")
+                    retry_draft["output"]["directory"] = str(root / "outputs")
+                    submitted_retry = await retry_supervisor.submit(retry_draft, operation_id="op_late_retry_submit")
+                    retry_id = submitted_retry["snapshot"]["workflow_id"]
+                    await asyncio.wait_for(retry_transcriber.first_started.wait(), timeout=2)
+                    retry_transcriber.first_release.set()
+                    await retry_supervisor._queue.join()
+                    failed = await retry_supervisor.get(retry_id)
+                    self.assertEqual(failed["status"], "failed")
+
+                    await retry_supervisor.retry(
+                        {
+                            "workflow_id": retry_id,
+                            "expected_attempt_id": failed["attempt"]["attempt_id"],
+                            "expected_sequence": failed["sequence"],
+                            "from_stage": "transcribing",
+                        },
+                        operation_id="op_late_retry",
+                    )
+                    await asyncio.wait_for(retry_transcriber.second_started.wait(), timeout=2)
+                    await asyncio.sleep(0.03)
+                    before_late = await retry_supervisor.get(retry_id)
+                    self.assertEqual(before_late["attempt"]["number"], 2)
+                    self.assertEqual(before_late["progress"]["completed_chunks"], 1)
+
+                    stale_progress = retry_transcriber.attempt_callbacks[0]
+                    stale_progress(
+                        {
+                            "phase": "transcribing",
+                            "detail": "stale attempt 1 overwrite",
+                            "progress": 0.99,
+                            "current_segment_index": 4,
+                            "segment_count": 4,
+                        }
+                    )
+                    await asyncio.sleep(0.03)
+                    after_late = await retry_supervisor.get(retry_id)
+                    self.assertEqual(after_late["attempt"]["attempt_id"], before_late["attempt"]["attempt_id"])
+                    self.assertEqual(after_late["progress"]["completed_chunks"], 1)
+                    self.assertEqual(after_late["progress"]["detail"], "attempt 2 chunk 1")
+
+                    retry_transcriber.second_release.set()
+                    await retry_supervisor._queue.join()
+                    self.assertEqual((await retry_supervisor.get(retry_id))["status"], "completed")
+                finally:
+                    await retry_supervisor.shutdown(interrupt=False)
+                    retry_registry.close()
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

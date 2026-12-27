@@ -17,8 +17,7 @@ import {
   matchingReferenceHotwordProfiles,
   mergeReferenceHotwords,
   parseHotwordInput,
-  preferredReferenceHotwordProfileId,
-  REFERENCE_HOTWORDS_MODEL,
+  preferredReferenceHotwordProfileName,
   runReferenceHotwordBatch,
   type ReferenceHotwordBatchFailure,
   type ReferenceHotwordRequestIdentity,
@@ -41,7 +40,8 @@ const selectedTemplateName = ref('');
 const referenceMarkdownPaths = ref<string[]>([]);
 const hotwordSourcePaths = ref<string[]>([]);
 const hotwordReferenceToAdd = ref('');
-const referenceHotwordProfileId = ref('');
+const referenceHotwordProfileName = ref('');
+const includeDefaultHotwords = ref(true);
 const privacyConfirmed = ref(false);
 const error = ref('');
 const controlErrors = ref<Record<string, string>>({});
@@ -69,6 +69,13 @@ const referenceHotwordFailures = ref<ReferenceHotwordBatchFailure[]>([]);
 const activeReferenceHotwordRequest = ref<ReferenceHotwordRequestIdentity | null>(null);
 let viewUnmounted = false;
 const manualHotwordCount = computed(() => parseHotwordInput(hotwordsText.value).length);
+const defaultHotwords = computed(() => appStore.hotwordSettings.default_hotwords ?? []);
+const effectiveHotwordCount = computed(() => {
+  const merged = includeDefaultHotwords.value && defaultHotwords.value.length
+    ? mergeReferenceHotwords(hotwordsText.value, defaultHotwords.value).text
+    : hotwordsText.value;
+  return parseHotwordInput(merged).length;
+});
 const pyannoteReady = computed(() => appStore.settings.models?.pyannote_exists ?? false);
 const qwenReady = computed(() => appStore.settings.models?.qwen_exists ?? false);
 const runtimeReadiness = computed(() => (appStore.settings.health?.model_readiness ?? null) as Record<string, any> | null);
@@ -84,7 +91,7 @@ const availableProfiles = computed<WorkflowSummaryProfile[]>(() => {
     model: profile.model,
     max_input_tokens: profile.max_input_tokens,
     max_output_tokens: profile.max_output_tokens,
-    auth_mode: profile.api_key.trim() ? 'bearer' : 'none',
+    auth_mode: (profile.has_api_key || profile.api_key.trim()) ? 'bearer' : 'none',
     provider_binding_sha256: `catalog:${profile.id}:v${profile.version}`,
   }));
 });
@@ -100,21 +107,21 @@ const availableTemplates = computed<WorkflowSummaryTemplate[]>(() => {
 const selectedProfile = computed(() =>
   availableProfiles.value.find((profile) => profile.name === selectedProfileName.value) ?? null,
 );
-const referenceHotwordProfiles = computed(() => matchingReferenceHotwordProfiles(catalogs.value.summary_profiles));
+const referenceHotwordProfiles = computed(() => matchingReferenceHotwordProfiles(availableProfiles.value));
 const selectedReferenceHotwordProfile = computed(() =>
-  referenceHotwordProfiles.value.find((profile) => profile.id === referenceHotwordProfileId.value) ?? null,
+  referenceHotwordProfiles.value.find((profile) => profile.name === referenceHotwordProfileName.value) ?? null,
 );
 const availableHotwordReferences = computed(() => referenceMarkdownPaths.value.filter((path) => !hotwordSourcePaths.value.includes(path)));
 const referenceHotwordAuthorizationText = computed(() => {
   if (!hotwordSourcePaths.value.length) return '请选择用于提取热词的文本文件。';
   const profile = selectedReferenceHotwordProfile.value;
   if (!profile) {
-    return `请在设置中添加模型为 ${REFERENCE_HOTWORDS_MODEL} 的总结 Profile 并配置 API Key。`;
+    return '请先在设置中添加可用的模型 Profile 并配置 API Key（可在“热词提取配置”指定默认项）。';
   }
   if (profile.auth_mode !== 'bearer') {
-    return `所选 Profile 尚未配置 API Key。请在设置中为 ${REFERENCE_HOTWORDS_MODEL} Profile 填写并保存密钥。`;
+    return `所选 Profile（${profile.name}）尚未配置 API Key。请在设置中填写并保存密钥。`;
   }
-  return `将所选的 ${hotwordSourcePaths.value.length} 个文本文件依次发送到 ${profile.base_url}，使用模型 ${REFERENCE_HOTWORDS_MODEL} 提取热词。`;
+  return `将所选的 ${hotwordSourcePaths.value.length} 个文本文件依次发送到 ${profile.base_url}，使用模型 ${profile.model} 提取热词。`;
 });
 const selectedTemplate = computed(() =>
   availableTemplates.value.find((template) => template.name === selectedTemplateName.value) ?? null,
@@ -154,7 +161,7 @@ watch(hotwordSourcePaths, () => {
 });
 watch(() => {
   const profile = selectedReferenceHotwordProfile.value;
-  return profile ? `${profile.id}:${profile.version}` : '';
+  return profile ? `${profile.name}:${profile.id}:${profile.version}:${profile.model}:${profile.base_url}` : '';
 }, () => {
   referenceHotwordError.value = '';
   referenceHotwordNotice.value = '';
@@ -175,26 +182,63 @@ const visibleRecentWorkflows = computed(() => recentWorkflows.value.slice(0, rec
 const runningCount = computed(() => activeWorkflows.value.filter((item) => ['running', 'paused', 'waiting_for_secret'].includes(item.status)).length);
 const queuedCount = computed(() => activeWorkflows.value.filter((item) => item.status === 'queued').length);
 
+function syncReferenceHotwordProfileSelection(forceConfigured = false): void {
+  const profiles = referenceHotwordProfiles.value;
+  if (!profiles.length) {
+    referenceHotwordProfileName.value = '';
+    return;
+  }
+  const hasCurrent = profiles.some((profile) => profile.name === referenceHotwordProfileName.value);
+  if (forceConfigured || !hasCurrent) {
+    referenceHotwordProfileName.value = preferredReferenceHotwordProfileName(
+      profiles,
+      appStore.hotwordSettings.profile_name,
+      selectedProfile.value,
+    );
+  }
+}
+
+async function reloadCatalogs(): Promise<void> {
+  try {
+    const value = await api.loadWorkflowCatalogs();
+    catalogs.value = value;
+    if (!selectedProfileName.value || !value.summary_profiles.some((profile) => profile.name === selectedProfileName.value)) {
+      selectedProfileName.value = value.summary_profiles[0]?.name || '';
+    }
+    if (!selectedTemplateName.value || !value.summary_templates.some((template) => template.name === selectedTemplateName.value)) {
+      selectedTemplateName.value = value.summary_templates[0]?.name || '';
+    }
+    syncReferenceHotwordProfileSelection();
+  } catch (reason) {
+    error.value = String(reason);
+  }
+}
+
 watch(
   () => appStore.initialized,
   (initialized) => {
     if (!initialized) return;
     if (!outputDir.value) outputDir.value = appStore.appInfo?.outputs_dir || 'outputs';
-    void api.loadWorkflowCatalogs().then((value) => {
-      catalogs.value = value;
-      if (!selectedProfileName.value) selectedProfileName.value = value.summary_profiles[0]?.name || '';
-      if (!selectedTemplateName.value) selectedTemplateName.value = value.summary_templates[0]?.name || '';
-      if (!referenceHotwordProfileId.value) {
-        const currentSummaryProfile = value.summary_profiles.find((profile) => profile.name === (selectedProfileName.value || value.summary_profiles[0]?.name));
-        referenceHotwordProfileId.value = preferredReferenceHotwordProfileId(value.summary_profiles, currentSummaryProfile ?? null);
-      }
-    }).catch((reason) => {
-      error.value = String(reason);
-    });
+    void reloadCatalogs();
     if (!selectedProfileName.value) selectedProfileName.value = availableProfiles.value[0]?.name || '';
     if (!selectedTemplateName.value) selectedTemplateName.value = availableTemplates.value[0]?.name || '';
+    syncReferenceHotwordProfileSelection();
   },
   { immediate: true },
+);
+
+watch(
+  () => appStore.hotwordSettings.profile_name,
+  () => {
+    syncReferenceHotwordProfileSelection(true);
+  },
+);
+
+watch(
+  () => appStore.summaryProfiles.profiles,
+  () => {
+    if (appStore.initialized) void reloadCatalogs();
+  },
 );
 
 function cancelActiveReferenceHotwordRequest(): void {
@@ -220,11 +264,11 @@ async function extractReferenceHotwords(): Promise<void> {
     return;
   }
   if (!profile) {
-    referenceHotwordError.value = `请先在设置中添加模型为 ${REFERENCE_HOTWORDS_MODEL} 的总结 Profile。`;
+    referenceHotwordError.value = '请先在设置中添加可用的模型 Profile 并配置 API Key。';
     return;
   }
   if (profile.auth_mode !== 'bearer') {
-    referenceHotwordError.value = '所选 MiMo Profile 未配置 API Key，请到设置中填写并保存。';
+    referenceHotwordError.value = `所选热词提取 Profile（${profile.name}）未配置 API Key，请到设置中填写并保存。`;
     return;
   }
   if (referenceHotwordsBusy.value || submitting.value) return;
@@ -241,9 +285,12 @@ async function extractReferenceHotwords(): Promise<void> {
       paths,
       profileId: profile.id,
       profileVersion: profile.version,
+      profileModel: profile.model,
+      profileBaseUrl: profile.base_url,
       createRequestId: () => crypto.randomUUID(),
       extract: api.extractReferenceHotwords,
       shouldContinue: () => !viewUnmounted && !referenceHotwordCancelRequested.value
+        && selectedReferenceHotwordProfile.value?.name === profile.name
         && selectedReferenceHotwordProfile.value?.id === profile.id
         && selectedReferenceHotwordProfile.value?.version === profile.version,
       onStart: (request, index, total) => {
@@ -338,6 +385,7 @@ function buildDraft(): WorkflowDraft {
     devicePolicy: devicePolicy.value,
     recordingBackground: recordingBackground.value,
     hotwordsText: hotwordsText.value,
+    defaultHotwords: includeDefaultHotwords.value ? defaultHotwords.value : [],
     extraInstruction: extraInstruction.value,
     profile,
     template,
@@ -413,11 +461,24 @@ async function refresh(): Promise<void> {
   if (refreshing.value) return;
   refreshing.value = true;
   try {
-    await workflowStore.refresh();
+    if (!workflowStore.isReady) {
+      await workflowStore.retryStartup();
+    } else {
+      await workflowStore.refresh();
+    }
   } catch (reason) {
     error.value = String(reason);
   } finally {
     refreshing.value = false;
+  }
+}
+
+async function retryRuntimeStartup(): Promise<void> {
+  error.value = '';
+  try {
+    await workflowStore.retryStartup();
+  } catch (reason) {
+    error.value = String(reason);
   }
 }
 
@@ -634,8 +695,14 @@ function phaseLabel(value: string | null | undefined): string {
       </header>
 
       <div v-if="error" class="workflow-error">{{ error }}</div>
-      <div v-if="workflowStore.runtimeStatus && ['unavailable', 'error'].includes(workflowStore.runtimeStatus.state)" class="workflow-error">
-        Runtime 不可用：{{ workflowStore.runtimeStatus.detail || '请查看 AppData/ASR Local/logs 中的诊断日志' }}
+      <div v-if="workflowStore.startupError || (workflowStore.runtimeStatus && ['unavailable', 'error'].includes(workflowStore.runtimeStatus.state))" class="workflow-error">
+        <div>Runtime 不可用：{{ workflowStore.runtimeStatus?.detail || workflowStore.startupError || '请查看 AppData/ASR Local/logs 中的诊断日志' }}</div>
+        <div class="workflow-actions">
+          <button type="button" :disabled="workflowStore.initializing" @click="retryRuntimeStartup">
+            {{ workflowStore.initializing ? '重试中…' : '重试启动转录服务' }}
+          </button>
+          <button class="ghost" type="button" @click="appStore.setActiveView('settings')">前往设置检测 Runtime</button>
+        </div>
       </div>
 
       <label>
@@ -729,8 +796,12 @@ function phaseLabel(value: string | null | undefined): string {
             <span>热词（每行一个）</span>
             <textarea v-model="hotwordsText" rows="4" placeholder="Qwen\nASR Local" />
             <small class="field-hint">
-              {{ manualHotwordCount }} 项（已去重）
+              当次 {{ manualHotwordCount }} 项<template v-if="includeDefaultHotwords && defaultHotwords.length">，合并常驻后共 {{ effectiveHotwordCount }} 项</template>（已去重）
             </small>
+          </label>
+          <label v-if="defaultHotwords.length" class="checkbox-row">
+            <input v-model="includeDefaultHotwords" type="checkbox" />
+            <span>包含设置中的全局常驻热词（{{ defaultHotwords.length }} 项）</span>
           </label>
           <div class="privacy-confirmation">
             <label>
@@ -754,14 +825,14 @@ function phaseLabel(value: string | null | undefined): string {
             <small class="field-hint">可从参考速记添加或批量选择 Markdown / TXT 文件。文件会依次提取，长文本会分段发送并合并热词，可能需要更长时间和产生更多用量。</small>
             <label v-if="referenceHotwordProfiles.length > 1">
               <span>热词提取 Profile</span>
-              <select v-model="referenceHotwordProfileId" :disabled="referenceHotwordsBusy">
+              <select v-model="referenceHotwordProfileName" :disabled="referenceHotwordsBusy">
                 <option value="">未选择</option>
-                <option v-for="profile in referenceHotwordProfiles" :key="profile.id" :value="profile.id">
-                  {{ profile.name }} · {{ profile.base_url }}
+                <option v-for="profile in referenceHotwordProfiles" :key="profile.name" :value="profile.name">
+                  {{ profile.name }} · {{ profile.model }}
                 </option>
               </select>
             </label>
-            <strong v-else-if="selectedReferenceHotwordProfile">热词提取 Profile：{{ selectedReferenceHotwordProfile.name }}</strong>
+            <strong v-else-if="selectedReferenceHotwordProfile">热词提取 Profile：{{ selectedReferenceHotwordProfile.name }}（{{ selectedReferenceHotwordProfile.model }}）</strong>
             <p>{{ referenceHotwordAuthorizationText }}</p>
             <button
               type="button"
@@ -801,7 +872,7 @@ function phaseLabel(value: string | null | undefined): string {
             <h2>任务中心</h2>
             <small>最多并行 {{ workflowStore.capabilities?.max_inflight_workflows ?? '—' }} 个任务</small>
           </div>
-          <button class="ghost icon-button" type="button" title="刷新任务" :disabled="refreshing" @click="refresh">
+          <button class="ghost icon-button" type="button" title="刷新任务" :disabled="refreshing || (!workflowStore.isReady && workflowStore.initializing)" @click="refresh">
             <RefreshCw :size="16" :class="{ spinning: refreshing }" />
           </button>
         </header>
@@ -855,7 +926,9 @@ function phaseLabel(value: string | null | undefined): string {
               </div>
             </div>
           </li>
-          <li v-if="activeWorkflows.length === 0" class="empty-state">当前没有运行或排队任务。</li>
+          <li v-if="activeWorkflows.length === 0" class="empty-state">
+            {{ !workflowStore.isReady && workflowStore.initializing ? '正在启动转录服务并加载任务记录…' : !workflowStore.isReady ? '转录服务未就绪，暂无法加载或提交任务。' : '当前没有运行或排队任务。' }}
+          </li>
         </ol>
 
         <section v-if="recentWorkflows.length" class="recent-task-section">

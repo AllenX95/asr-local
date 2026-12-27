@@ -194,4 +194,30 @@ describe('workflow store snapshot convergence', () => {
     await store.refresh()
     expect(store.workflowsById.wf_store).toBeUndefined()
   })
+
+  it('tracks initializing and startupError and recovers cleanly via retryStartup', async () => {
+    const runtime = new ControlledRuntime()
+    let failFirst = true
+    runtime.listOverride = () => {
+      if (failFirst) {
+        failFirst = false
+        return Promise.reject(new Error('DEPENDENCY_MISSING: torch'))
+      }
+      return Promise.resolve([snapshot(1)])
+    }
+    const store = useWorkflowStore()
+    expect(store.initializing).toBe(true)
+    expect(store.isReady).toBe(false)
+
+    await expect(store.configure(runtime)).rejects.toThrow('DEPENDENCY_MISSING: torch')
+    expect(store.initializing).toBe(false)
+    expect(store.isReady).toBe(false)
+    expect(store.startupError).toContain('DEPENDENCY_MISSING: torch')
+
+    await store.retryStartup()
+    expect(store.initializing).toBe(false)
+    expect(store.isReady).toBe(true)
+    expect(store.startupError).toBe('')
+    expect(store.workflowsById.wf_store.sequence).toBe(1)
+  })
 })

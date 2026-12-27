@@ -17,6 +17,7 @@ export interface ReferenceHotwordFailureContext {
   referencePath?: unknown
   referenceSizeBytes?: number
   profileVersion?: unknown
+  model?: unknown
 }
 
 function documentError(error: unknown): { code: string; detail?: string } | null {
@@ -65,10 +66,13 @@ export function logReferenceHotwordFailure(
       : document?.code ?? (context.stage === 'validation' || (error instanceof Error
         && (error.message.startsWith('INVALID_REQUEST:') || /^(referencePath|profileId) must be a string$/u.test(error.message)))
         ? 'INVALID_REQUEST' : 'UNEXPECTED_ERROR')
+    const loggedModel = typeof context.model === 'string' && /^[a-zA-Z0-9._:/-]{1,128}$/u.test(context.model.trim())
+      ? context.model.trim()
+      : REFERENCE_HOTWORDS_MODEL
     const data: Record<string, string | number> = {
       stage: context.stage,
       error_code: code,
-      model: REFERENCE_HOTWORDS_MODEL,
+      model: loggedModel,
       elapsed_ms: Math.max(0, Date.now() - context.startedAt),
     }
     if (context.requestId && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(context.requestId)) {

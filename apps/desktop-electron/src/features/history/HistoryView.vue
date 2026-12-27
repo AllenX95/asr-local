@@ -37,7 +37,7 @@ async function refreshAll(): Promise<void> {
         <h1>历史</h1>
         <p>扫描 outputs/transcripts 与 outputs/summary 中的转录稿和总结稿。</p>
       </div>
-      <button type="button" @click="refreshAll">
+      <button type="button" :disabled="store.historyLoading || (!workflowStore.isReady && workflowStore.initializing)" @click="refreshAll">
         <RefreshCw :size="17" />
         刷新
       </button>
@@ -55,28 +55,48 @@ async function refreshAll(): Promise<void> {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="item in store.history" :key="item.id">
-            <td><span class="kind-pill">{{ item.kind }}</span></td>
-            <td>
-              <button class="link-button" type="button" @click="store.loadMarkdownPath(item.path, true, historyView(item.kind))">
-                <FileText :size="16" />
-                {{ item.title }}
-              </button>
-              <small>{{ item.path }}</small>
-            </td>
-            <td>{{ formatSize(item.size_bytes) }}</td>
-            <td>{{ formatTime(item.modified_ms) }}</td>
-            <td>
-              <button class="icon-button" type="button" title="定位文件" @click="store.openPath(item.path)">
-                <ExternalLink :size="16" />
-              </button>
-            </td>
+          <tr v-if="store.historyLoading && !store.historyLoaded">
+            <td colspan="5">正在加载历史文件…</td>
           </tr>
+          <tr v-else-if="store.historyError && !store.history.length">
+            <td colspan="5" class="workflow-error">历史文件加载失败：{{ store.historyError }}</td>
+          </tr>
+          <tr v-else-if="!store.history.length">
+            <td colspan="5">暂无历史转录或总结文件。</td>
+          </tr>
+          <template v-else>
+            <tr v-for="item in store.history" :key="item.id">
+              <td><span class="kind-pill">{{ item.kind }}</span></td>
+              <td>
+                <button class="link-button" type="button" :disabled="!workflowStore.isReady" @click="store.loadMarkdownPath(item.path, true, historyView(item.kind))">
+                  <FileText :size="16" />
+                  {{ item.title }}
+                </button>
+                <small>{{ item.path }}</small>
+              </td>
+              <td>{{ formatSize(item.size_bytes) }}</td>
+              <td>{{ formatTime(item.modified_ms) }}</td>
+              <td>
+                <button class="icon-button" type="button" title="定位文件" :disabled="!workflowStore.isReady" @click="store.openPath(item.path)">
+                  <ExternalLink :size="16" />
+                </button>
+              </td>
+            </tr>
+          </template>
         </tbody>
       </table>
     </div>
 
-    <div v-if="workflowStore.workflows.length" class="panel table-panel">
+    <div v-if="!workflowStore.isReady && workflowStore.initializing" class="panel table-panel">
+      <header class="panel-header compact">
+        <div>
+          <h2>Workflow v2 任务</h2>
+          <small>正在启动转录服务并加载任务记录…</small>
+        </div>
+      </header>
+    </div>
+
+    <div v-else-if="workflowStore.workflows.length" class="panel table-panel">
       <header class="panel-header compact">
         <div>
           <h2>Workflow v2 任务</h2>

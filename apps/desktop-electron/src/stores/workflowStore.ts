@@ -16,6 +16,8 @@ export const useWorkflowStore = defineStore('workflow', () => {
   const capabilities = ref<Awaited<ReturnType<WorkflowRuntime['capabilities']>> | null>(null)
   const runtimeStatus = ref<RuntimeStatusEvent | null>(null)
   const configured = ref(false)
+  const initializing = ref(true)
+  const startupError = ref('')
   let unsubscribe: (() => void) | null = null
   let unsubscribeRuntimeStatus: (() => void) | null = null
   let reconcileTask: { runtime: WorkflowRuntime; promise: Promise<void> } | null = null
@@ -113,6 +115,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
         capabilities.value = runtimeCapabilities
         applySnapshotList(snapshots, baseline)
         configured.value = true
+        startupError.value = ''
         const selectedId = selectedWorkflowId.value
         if (!selectedId) return
         try {
@@ -134,20 +137,51 @@ export const useWorkflowStore = defineStore('workflow', () => {
     unsubscribeRuntimeStatus?.()
     runtime.value = nextRuntime
     configured.value = false
+    initializing.value = true
+    startupError.value = ''
     runtimeStatus.value = null
     unsubscribe = nextRuntime.subscribe(reduceEvent)
     unsubscribeRuntimeStatus = nextRuntime.subscribeRuntimeStatus((status) => {
       if (runtime.value !== nextRuntime) return
       runtimeStatus.value = status
       if (status.state === 'ready') {
-        void reconcileRuntime(nextRuntime).catch(() => {
+        void reconcileRuntime(nextRuntime).catch((error) => {
           configured.value = false
+          startupError.value = error instanceof Error ? error.message : String(error)
         })
       } else if (status.state === 'unavailable' || status.state === 'error') {
         configured.value = false
+        if (status.detail) startupError.value = status.detail
       }
     })
-    await reconcileRuntime(nextRuntime)
+    try {
+      await reconcileRuntime(nextRuntime)
+    } catch (error) {
+      startupError.value = error instanceof Error ? error.message : String(error)
+      throw error
+    } finally {
+      initializing.value = false
+    }
+  }
+
+  async function retryStartup(): Promise<void> {
+    const runtimeInstance = runtime.value
+    if (!runtimeInstance) return
+    initializing.value = true
+    startupError.value = ''
+    try {
+      await reconcileRuntime(runtimeInstance)
+    } catch (error) {
+      startupError.value = error instanceof Error ? error.message : String(error)
+      throw error
+    } finally {
+      initializing.value = false
+    }
+  }
+
+  function syncInitialRuntimeStatus(status: RuntimeStatusEvent | null): void {
+    if (!status || runtimeStatus.value !== null) return
+    runtimeStatus.value = status
   }
 
   async function submit(draft: WorkflowDraft): Promise<WorkflowSnapshot> {
@@ -213,8 +247,12 @@ export const useWorkflowStore = defineStore('workflow', () => {
     selectedWorkflowId,
     capabilities,
     runtimeStatus,
+    initializing,
+    startupError,
     isReady,
     configure,
+    retryStartup,
+    syncInitialRuntimeStatus,
     submit,
     refresh,
     control,

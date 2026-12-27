@@ -177,13 +177,13 @@ describe('HostServices trusted workflow draft', () => {
 
     await host.saveTemplate('新模板', '新 prompt')
     const saved = await readFile(filePath, 'utf8')
-    expect(saved).toContain('catalog_version = 18')
+    expect(saved).toContain('catalog_version = 19')
     expect(saved).toContain('owner = "keep"')
     expect(saved).not.toContain('template_catalog_version')
 
     await host.deleteTemplate('旧模板')
     const deleted = await readFile(filePath, 'utf8')
-    expect(deleted).toContain('catalog_version = 18')
+    expect(deleted).toContain('catalog_version = 19')
     expect(deleted).toContain('owner = "keep"')
   })
 
@@ -517,5 +517,24 @@ describe('HostServices trusted workflow draft', () => {
     expect(history.some((item) => item.title === 'new--wf_1.md')).toBe(true)
     expect(history.some((item) => item.title === 'old--wf_2.md')).toBe(true)
     expect(history.some((item) => item.title === 'job.md')).toBe(false)
+  })
+
+  it('persists hotword extraction settings with normalized, deduplicated default hotwords', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'asr-local-hotword-settings-'))
+    const configDir = path.join(root, 'config')
+    await mkdir(configDir, { recursive: true })
+    const host = new HostServices(root, configDir, path.join(root, 'outputs'))
+
+    await expect(host.loadHotwordSettings()).resolves.toEqual({ profile_name: '', default_hotwords: [] })
+
+    const saved = await host.saveHotwordSettings({
+      profile_name: '  dfv4.1  ',
+      default_hotwords: ['  Qwen3-ASR ', 'ＡＳＲ Local', 'asr local', '', '\u202eBadTerm', 'AlphaOrg'],
+    })
+    expect(saved).toEqual({
+      profile_name: 'dfv4.1',
+      default_hotwords: ['Qwen3-ASR', 'ＡＳＲ Local', 'AlphaOrg'],
+    })
+    await expect(host.loadHotwordSettings()).resolves.toEqual(saved)
   })
 })

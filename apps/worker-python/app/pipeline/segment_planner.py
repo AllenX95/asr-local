@@ -42,8 +42,12 @@ def plan_segments(
             continue
         previous = merged[-1]
         same_speaker = previous.speaker == current.speaker
-        small_gap = current.start_ms - previous.end_ms <= merge_gap_ms
-        if same_speaker and (small_gap or current.duration_ms < min_segment_ms):
+        gap_ms = current.start_ms - previous.end_ms
+        small_gap = gap_ms <= merge_gap_ms
+        # Short turns (< min_segment_ms) must also satisfy the merge gap limit
+        # so multi-second/multi-minute silences are never bridged into ASR input.
+        mergeable_short_turn = current.duration_ms < min_segment_ms and gap_ms <= merge_gap_ms
+        if same_speaker and (small_gap or mergeable_short_turn):
             merged[-1] = DiarizationTurn(
                 previous.speaker,
                 previous.start_ms,

@@ -4,6 +4,8 @@
 
 ## 当前参考资料
 
+- [第二阶段性能优化 PRD（个人使用版）](./PRD_Performance_Optimization_Phase2_2026-12.md) 定义 GPU 组批实验、转录质量与响应验收，以及按需推进的后续优化。
+- [第一阶段性能优化与可靠性 PRD（个人使用版）](./PRD_Performance_Optimization_2026-12.md) 列出 5 项改动、长静音分段修复和日常验证方法。
 - [Electron 迁移实现报告](./Electron_Migration_Implementation_Report.md)：当前 Electron + Vue + Python Runtime 架构及迁移结果。
 - [Workflow Runtime v2 合同](./worker-contract-v2.md)：桌面端与 Python Runtime 的当前 JSONL 协议。
 - [Workflow v2 Schema 与 Fixture](../contracts/workflow-v2/README.md)：跨层契约资产及兼容性测试说明。
@@ -15,6 +17,9 @@
 
 ## 设计与验证记录
 
+- [第二阶段 CUDA 组批实测与验收记录](./benchmarks/2026-12-27-phase2-cuda-batching-validation.md) 记录方案 A/B/C 的真实 GPU 对照、桶首现顺序优化、全量差异原音复听及桌面端离线闭环验收结果。
+- [性能评审与优化建议](./benchmarks/2026-12-26-performance-review.md) 汇总音频、工作流、桌面端与 GPU 调度的性能实验、实施顺序和回归标准。
+- [性能评审复核与独立全栈审计](./benchmarks/2026-12-26-performance-review-audit.md) 对上述评审做逐项源码核查与优先级重校，并补充全栈遗漏项和三阶段路线图。
 - [`superpowers/specs/`](./superpowers/specs/)：按日期保存的设计与实施记录；文件中的未来时态和阶段状态以当前代码及上方文档为准。
 - [`benchmarks/`](./benchmarks/)：模型、性能和生产门槛记录。
 - [`research/`](./research/)：专项技术研究。

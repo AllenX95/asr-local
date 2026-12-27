@@ -9,6 +9,7 @@ export const ALLOWED_COMMANDS = new Set([
   'delete_asr_profile', 'load_summary_profiles', 'save_summary_profile',
   'delete_summary_profile', 'load_summary_templates', 'save_summary_template',
   'delete_summary_template', 'list_history_items',
+  'load_hotword_settings', 'save_hotword_settings',
   'worker_health_check',
   'extract_reference_hotwords', 'cancel_reference_hotwords',
   'workflow_v2_catalogs', 'workflow_v2_prompt_preview', 'workflow_v2_submit',

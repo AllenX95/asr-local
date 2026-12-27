@@ -97,4 +97,15 @@ describe('reference hotword failure diagnostics', () => {
     expect(recorded).toContain('UNEXPECTED_ERROR')
     expect(recorded).toContain('REFERENCE_HOTWORD_NETWORK_ERROR')
   })
+
+  it('logs safe custom model names and falls back when context model contains untrusted characters', () => {
+    const logger = { error: vi.fn() }
+    logReferenceHotwordFailure(logger, { stage: 'provider', startedAt: Date.now(), model: 'deepseek-flash' }, new ReferenceHotwordError('timeout'))
+    expect(logger.error).toHaveBeenCalledWith('Reference hotword extraction failed', expect.objectContaining({ model: 'deepseek-flash' }))
+
+    logReferenceHotwordFailure(logger, { stage: 'provider', startedAt: Date.now(), model: 'bad model secret\nline' }, new ReferenceHotwordError('timeout'))
+    const secondCall = JSON.stringify(logger.error.mock.calls[1])
+    expect(secondCall).not.toContain('secret')
+    expect(secondCall).toContain('mimo-v2.6-flash')
+  })
 })

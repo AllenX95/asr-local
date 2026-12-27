@@ -6,18 +6,35 @@ import { EventEmitter } from 'node:events'
 
 type PendingRequest = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
 type ProtocolMessage = { kind?: string; request_id?: string; ok?: boolean; result?: unknown; error?: { code?: string; message?: string }; payload?: unknown }
+export interface RuntimeStatusPayload {
+  state: 'starting' | 'ready' | 'unavailable' | 'stopping' | 'stopped' | 'error'
+  occurred_at: string
+  detail?: string
+  pid?: number
+}
 
 export class WorkflowRuntimeClient extends EventEmitter {
   private child: ChildProcessWithoutNullStreams | null = null
   private pending = new Map<string, PendingRequest>()
   private nextRequestId = 0
   private starting: Promise<void> | null = null
+  private handshaken = false
   private shuttingDown = false
   private restartTimer: NodeJS.Timeout | null = null
   private restartAttemptedForOutage = false
+  private latestStatus: RuntimeStatusPayload | null = null
   private startupRollbackChildren = new WeakSet<ChildProcessWithoutNullStreams>()
 
   constructor(private readonly projectRoot: string, private readonly options: { stderrSink?: (text: string) => void } = {}) { super() }
+
+  getRuntimeStatus(): RuntimeStatusPayload | null {
+    return this.latestStatus
+  }
+
+  private emitRuntimeStatus(status: RuntimeStatusPayload): void {
+    this.latestStatus = status
+    this.emit('runtime-status', status)
+  }
 
   async request(method: string, params: Record<string, unknown>, operationId?: string): Promise<unknown> {
     await this.ensureStarted()
@@ -32,13 +49,23 @@ export class WorkflowRuntimeClient extends EventEmitter {
     }
     const child = this.child
     if (!child) {
+      this.handshaken = false
       this.shuttingDown = false
       return
     }
-    this.emit('runtime-status', { state: 'stopping', occurred_at: new Date().toISOString(), detail: '正在停止 Python Runtime' })
-    try {
-      await this.send('runtime.shutdown', { mode: 'interrupt', grace_ms: 10_000 }, undefined, 12_000)
-    } catch {
+    const wasHandshaken = this.handshaken
+    this.handshaken = false
+    this.emitRuntimeStatus({ state: 'stopping', occurred_at: new Date().toISOString(), detail: '正在停止转录服务' })
+    if (wasHandshaken) {
+      try {
+        await this.send('runtime.shutdown', { mode: 'interrupt', grace_ms: 10_000 }, undefined, 12_000)
+      } catch {
+        child.kill()
+      }
+    } else {
+      const shutdownError = new Error('Workflow runtime stopped during startup')
+      for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(shutdownError) }
+      this.pending.clear()
       child.kill()
     }
     await new Promise<void>((resolve) => {
@@ -46,12 +73,19 @@ export class WorkflowRuntimeClient extends EventEmitter {
       const timer = setTimeout(() => { child.kill(); resolve() }, 2_000)
       child.once('exit', () => { clearTimeout(timer); resolve() })
     })
+    const shutdownError = new Error('Workflow runtime stopped')
+    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(shutdownError) }
+    this.pending.clear()
     this.child = null
-    this.emit('runtime-status', { state: 'stopped', occurred_at: new Date().toISOString(), detail: 'Python Runtime 已停止' })
+    this.handshaken = false
+    this.emitRuntimeStatus({ state: 'stopped', occurred_at: new Date().toISOString(), detail: '转录服务已停止' })
     this.shuttingDown = false
   }
 
   private async ensureStarted(): Promise<void> {
+    if (this.shuttingDown) {
+      throw new Error('Workflow runtime is shutting down')
+    }
     if (this.starting) {
       await this.starting
       return
@@ -62,7 +96,8 @@ export class WorkflowRuntimeClient extends EventEmitter {
   }
 
   private async start(): Promise<void> {
-    this.emit('runtime-status', { state: 'starting', occurred_at: new Date().toISOString(), detail: '正在启动 Python Runtime' })
+    this.handshaken = false
+    this.emitRuntimeStatus({ state: 'starting', occurred_at: new Date().toISOString(), detail: '正在启动转录服务' })
     const workerDir = path.join(this.projectRoot, 'apps', 'worker-python')
     const configured = process.env.ASR_LOCAL_PYTHON?.trim()
     const packagedPython = path.join(this.projectRoot, 'runtime', 'python', 'python.exe')
@@ -82,43 +117,58 @@ export class WorkflowRuntimeClient extends EventEmitter {
       },
     })
     this.child = child
-    this.emit('runtime-status', { state: 'starting', occurred_at: new Date().toISOString(), detail: 'Python Runtime 已启动，正在握手', pid: child.pid })
+    this.emitRuntimeStatus({ state: 'starting', occurred_at: new Date().toISOString(), detail: '正在启动转录服务，等待运行环境握手', pid: child.pid })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
       const text = `[workflow-v2] ${chunk}`
       this.options.stderrSink?.(text)
       process.stderr.write(text)
     })
-    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => this.handleLine(line))
+    const stdoutReader = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    stdoutReader.on('line', (line) => this.handleLine(line))
     child.once('exit', (code, signal) => {
-      if (this.child === child) this.child = null
+      stdoutReader.close()
+      if (this.child === child) {
+        this.child = null
+        this.handshaken = false
+      }
       const error = new Error(`Workflow runtime exited (code=${code}, signal=${signal})`)
       for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error) }
       this.pending.clear()
       const startupRollback = this.startupRollbackChildren.delete(child)
       if (this.shuttingDown || startupRollback) return
       this.emit('unavailable', { code, signal })
-      this.emit('runtime-status', { state: 'unavailable', occurred_at: new Date().toISOString(), detail: `Python Runtime 意外退出 (code=${code}, signal=${signal})` })
+      this.emitRuntimeStatus({ state: 'unavailable', occurred_at: new Date().toISOString(), detail: `Python Runtime 意外退出 (code=${code}, signal=${signal})` })
       this.scheduleAutomaticRestart()
     })
     child.once('error', (error) => {
-      if (this.child === child) this.child = null
+      stdoutReader.close()
+      if (this.child === child) {
+        this.child = null
+        this.handshaken = false
+      }
       for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error) }
       this.pending.clear()
+      if (this.shuttingDown) return
       this.emit('error', error)
-      this.emit('runtime-status', { state: 'error', occurred_at: new Date().toISOString(), detail: `Python Runtime 启动失败: ${error.message}` })
+      this.emitRuntimeStatus({ state: 'error', occurred_at: new Date().toISOString(), detail: `Python Runtime 启动失败: ${error.message}` })
     })
     try {
       // Cold production imports can exceed the normal request timeout on Windows.
       const hello = await this.send('runtime.hello', { supported_versions: [2] }, undefined, 120_000) as { selected_version?: number; capabilities?: { pipeline_mode?: { resolved?: string } } }
+      if (this.shuttingDown) {
+        throw new Error('Workflow runtime stopped during startup')
+      }
       if (hello.selected_version !== 2) throw new Error('Workflow runtime did not negotiate protocol version 2')
       if (pipelineMode === 'production' && hello.capabilities?.pipeline_mode?.resolved !== 'production') {
         throw new Error('Production workflow runtime did not resolve production pipeline mode')
       }
-      this.emit('runtime-status', { state: 'ready', occurred_at: new Date().toISOString(), detail: 'Python Runtime v2 已就绪', pid: child.pid })
+      this.handshaken = true
+      this.emitRuntimeStatus({ state: 'ready', occurred_at: new Date().toISOString(), detail: '转录服务已就绪', pid: child.pid })
       this.restartAttemptedForOutage = false
     } catch (error) {
       const startupError = error instanceof Error ? error : new Error(String(error))
+      this.handshaken = false
       this.startupRollbackChildren.add(child)
       if (this.child === child) this.child = null
       child.kill()
@@ -127,11 +177,13 @@ export class WorkflowRuntimeClient extends EventEmitter {
         pending.reject(startupError)
       }
       this.pending.clear()
-      this.emit('runtime-status', {
-        state: 'error',
-        occurred_at: new Date().toISOString(),
-        detail: 'Python Runtime 启动失败: ' + startupError.message,
-      })
+      if (!this.shuttingDown) {
+        this.emitRuntimeStatus({
+          state: 'error',
+          occurred_at: new Date().toISOString(),
+          detail: 'Python Runtime 启动失败: ' + startupError.message,
+        })
+      }
       throw startupError
     }
   }
@@ -139,7 +191,7 @@ export class WorkflowRuntimeClient extends EventEmitter {
   private scheduleAutomaticRestart(): void {
     if (this.shuttingDown || this.restartTimer || this.restartAttemptedForOutage) return
     this.restartAttemptedForOutage = true
-    this.emit('runtime-status', { state: 'starting', occurred_at: new Date().toISOString(), detail: 'Python Runtime 意外退出，正在自动重启' })
+    this.emitRuntimeStatus({ state: 'starting', occurred_at: new Date().toISOString(), detail: 'Python Runtime 意外退出，正在自动重启' })
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null
       if (this.shuttingDown || this.child) return

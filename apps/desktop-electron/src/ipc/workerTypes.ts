@@ -28,6 +28,12 @@ export interface AppInfo {
   legacy_desktop_dir: string;
   worker_dir: string;
   contract_version: string;
+  runtime_status?: {
+    state: 'starting' | 'ready' | 'unavailable' | 'stopping' | 'stopped' | 'error';
+    occurred_at: string;
+    detail?: string;
+    pid?: number;
+  } | null;
   logs: SessionLogPaths | null;
 }
 
@@ -71,6 +77,7 @@ export interface SummaryProfile {
   base_url: string;
   model: string;
   api_key: string;
+  has_api_key?: boolean;
   max_input_tokens: number;
   max_output_tokens: number;
 }
@@ -85,6 +92,11 @@ export interface SummaryTemplate {
   version?: number;
   name: string;
   prompt: string;
+}
+
+export interface HotwordSettings {
+  profile_name: string;
+  default_hotwords: string[];
 }
 
 export interface WorkflowSummaryProfile {
@@ -111,6 +123,8 @@ export interface ExtractReferenceHotwordsRequest {
   referencePath: string;
   profileId: string;
   profileVersion: number;
+  profileModel?: string;
+  profileBaseUrl?: string;
 }
 
 export interface ReferenceHotwordExtractionResult {
