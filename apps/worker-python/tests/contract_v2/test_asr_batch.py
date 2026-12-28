@@ -995,6 +995,111 @@ class CandidateWindowAndStreamingTests(unittest.TestCase):
         finally:
             dispatcher.close()
 
+    def test_high_vram_batch_eight_keeps_first_window_four_uses_window_32_and_128s_budget(self) -> None:
+        submitted_window_sizes: list[int] = []
+        model_calls: list[int] = []
+
+        class HighVramModel:
+            def transcribe(self, *, audio, context, language, return_time_stamps):
+                model_calls.append(len(audio))
+                return [SimpleNamespace(text=f"ok-{i}", language="zh") for i in range(len(audio))]
+
+        runtime_key = RuntimeKey(model_path="models/Qwen")
+        # Task-local manager still reports default local_asr_batch_size() == 4;
+        # shared dispatcher owns high-VRAM tier target_batch_size=8, window=32, budget=128s.
+        manager = _StubModelManager(HighVramModel(), batch_size=4, max_batch_size=8, runtime_key=runtime_key)
+        dispatcher = GpuBatchDispatcher(
+            manager,
+            runtime_key,
+            target_batch_size=8,
+            hard_batch_size=8,
+            candidate_window_size=32,
+            max_total_audio_ms=128_000,
+            max_duration_times_count_ms=128_000,
+            coalesce_window_ms=0,
+        )
+        orig_submit = dispatcher.submit_attempt
+
+        def spy_submit(items):
+            submitted_window_sizes.append(len(items))
+            return orig_submit(items)
+
+        dispatcher.submit_attempt = spy_submit  # type: ignore[method-assign]
+        try:
+            # 40 segments: first 4 original (window 0 = 4), next 32 (window 1 = 32), tail 4 (window 2 = 4).
+            durations = [2_000] * 40
+            segs, audio, total_ms = _make_segments_and_audio(durations, sample_rate=1_000)
+            progress_events: list[dict] = []
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = transcribe_segments(
+                    _make_task(root, job_id="job-hv", force_external=False),
+                    audio=audio,
+                    sample_rate=1_000,
+                    speaker_segments=segs,
+                    total_ms=total_ms,
+                    job_dir=root,
+                    emit=lambda _id, upd: progress_events.append(upd),
+                    model_manager=manager,
+                    batch_executor=dispatcher,
+                    workflow_id="wf-hv",
+                    attempt_id="att-1",
+                )
+            self.assertEqual(len(result), 40)
+            self.assertEqual(submitted_window_sizes, [4, 32, 4])
+            # First window (4) -> 1 call of 4; second window (32) -> 4 calls of 8; tail (4) -> 1 call of 4.
+            self.assertEqual(model_calls, [4, 8, 8, 8, 8, 4])
+            transcribing = [e for e in progress_events if e.get("stage") == "transcribing" and "batch_size" in e]
+            self.assertTrue(all(e["batch_size"] == 8 for e in transcribing))
+
+            # Verify 128s budget packs 4 x 30.4s (121.6s <= 128s) into 1 batch, while 5 x 30.4s splits 4 + 1.
+            model_calls.clear()
+            long_segs = [
+                SpeakerSegment(f"segment-{idx + 1:04d}", "Speaker 1", 500 + idx * 31_000, 500 + idx * 31_000 + 30_000, 30_000)
+                for idx in range(9)
+            ]
+            long_total_ms = 500 + 9 * 31_000 + 500
+            long_audio = np.zeros(int(long_total_ms * 100 / 1000), dtype=np.float32)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                long_res = transcribe_segments(
+                    _make_task(root, job_id="job-hv-long", force_external=True),
+                    audio=long_audio,
+                    sample_rate=100,
+                    speaker_segments=long_segs,
+                    total_ms=long_total_ms,
+                    job_dir=root,
+                    model_manager=manager,
+                    batch_executor=dispatcher,
+                    workflow_id="wf-hv-long",
+                    attempt_id="att-1",
+                )
+            self.assertEqual(len(long_res), 9)
+            # First window (4 x 30.4s) -> [4]; second window (5 x 30.4s) -> [4, 1].
+            self.assertEqual(model_calls, [4, 4, 1])
+
+            # Verify explicit lower manager limit (batch_size=2) is never bypassed.
+            submitted_window_sizes.clear()
+            low_manager = _StubModelManager(HighVramModel(), batch_size=2, max_batch_size=8, runtime_key=runtime_key)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                transcribe_segments(
+                    _make_task(root, job_id="job-low-cap", force_external=False),
+                    audio=audio,
+                    sample_rate=1_000,
+                    speaker_segments=segs[:6],
+                    total_ms=total_ms,
+                    job_dir=root,
+                    model_manager=low_manager,
+                    batch_executor=dispatcher,
+                    workflow_id="wf-low-cap",
+                    attempt_id="att-1",
+                )
+            # First window capped to batch_size=2, subsequent uses dispatcher window (32) -> [2, 4].
+            self.assertEqual(submitted_window_sizes, [2, 4])
+        finally:
+            dispatcher.close()
+
 
 if __name__ == "__main__":
     unittest.main()

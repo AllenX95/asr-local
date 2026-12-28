@@ -177,13 +177,13 @@ describe('HostServices trusted workflow draft', () => {
 
     await host.saveTemplate('新模板', '新 prompt')
     const saved = await readFile(filePath, 'utf8')
-    expect(saved).toContain('catalog_version = 19')
+    expect(saved).toContain('catalog_version = 20')
     expect(saved).toContain('owner = "keep"')
     expect(saved).not.toContain('template_catalog_version')
 
     await host.deleteTemplate('旧模板')
     const deleted = await readFile(filePath, 'utf8')
-    expect(deleted).toContain('catalog_version = 19')
+    expect(deleted).toContain('catalog_version = 20')
     expect(deleted).toContain('owner = "keep"')
   })
 

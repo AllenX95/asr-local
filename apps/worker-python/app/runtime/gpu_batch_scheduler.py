@@ -64,6 +64,7 @@ class GpuBatchDispatcher:
         length_bucket_ms: int = 5_000,
         max_total_audio_ms: int = 120_000,
         max_duration_times_count_ms: int = 120_000,
+        candidate_window_size: int | None = None,
         execution_gate: Any | None = None,
     ) -> None:
         if model_manager is None:
@@ -76,10 +77,13 @@ class GpuBatchDispatcher:
             raise ValueError("invalid scheduler limits")
         if max_total_audio_ms <= 0 or max_duration_times_count_ms <= 0:
             raise ValueError("audio budgets must be positive")
+        if candidate_window_size is not None and candidate_window_size <= 0:
+            raise ValueError("candidate_window_size must be positive")
         self.model_manager = model_manager
         self.runtime_key = runtime_key
         self.target_batch_size = target_batch_size
         self.hard_batch_size = hard_batch_size
+        self.candidate_window_size = candidate_window_size
         self.max_active_workflows = max_active_workflows
         self.coalesce_window_ms = coalesce_window_ms
         self.length_bucket_ms = length_bucket_ms

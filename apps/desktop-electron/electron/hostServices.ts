@@ -13,7 +13,7 @@ const vendorTomlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '
 const TOML = (existsSync(vendorTomlPath) ? require(vendorTomlPath) : require('@iarna/toml')) as typeof import('@iarna/toml')
 
 type JsonObject = Record<string, any>
-const SUMMARY_TEMPLATE_CATALOG_VERSION = 19
+const SUMMARY_TEMPLATE_CATALOG_VERSION = 20
 const SUMMARY_POLICY_SNAPSHOT = Object.freeze({ id: 'asr-reference-mutual-check', version: 1 })
 
 export interface ReferenceDocumentSnapshot {

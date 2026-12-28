@@ -41,13 +41,14 @@ MAX_SEGMENT_MS = 30_000
 # hard safety ceiling.  The latter is configured in ModelManager so a future
 # scheduler can raise the operational size without rebuilding the model.
 ASR_SEGMENT_BATCH_SIZE = 4
-# Candidate window size for subsequent local CUDA batches when routed through
-# the shared GPU dispatcher.  The first window stays at ``batch_size`` in
-# original order to preserve time-to-first-progress; later windows group by
-# 5s bucket (ordered by first appearance to unblock contiguous progress) and
-# sort descending within each bucket so the dispatcher packs more segments per
-# model call without changing dispatcher budgets or fairness.
+# First candidate window always stays <= 4 segments in original order so
+# time-to-first-progress remains ~1s even when high-VRAM GPUs raise
+# target_batch_size to 8 and subsequent candidate windows to 32.
+ASR_FIRST_WINDOW_SIZE = 4
+# Default candidate window size for subsequent local CUDA batches when the
+# dispatcher does not specify a VRAM-tiered candidate_window_size.
 ASR_CUDA_CANDIDATE_WINDOW_SIZE = 16
+ASR_CUDA_HIGH_VRAM_CANDIDATE_WINDOW_SIZE = 32
 DEFAULT_JOB_RETENTION_DAYS = 14
 DEFAULT_JOB_RETENTION_COUNT = 100
 KEEP_NORMALIZED_WAV_ENV = "ASR_LOCAL_KEEP_NORMALIZED_WAV"
@@ -637,6 +638,7 @@ def _iter_segment_windows(
     *,
     batch_size: int,
     candidate_window_size: int | None,
+    first_window_size: int = ASR_FIRST_WINDOW_SIZE,
 ) -> list[tuple[int, int, bool]]:
     if segment_count <= 0:
         return []
@@ -652,7 +654,7 @@ def _iter_segment_windows(
         ]
 
     effective_window = int(candidate_window_size)
-    first_end = min(effective_batch, segment_count)
+    first_end = min(max(1, int(first_window_size)), effective_batch, segment_count)
     windows: list[tuple[int, int, bool]] = [(0, first_end, False)]
     for start in range(first_end, segment_count, effective_window):
         windows.append((start, min(start + effective_window, segment_count), True))
@@ -708,21 +710,37 @@ def transcribe_segments(
             )()
         )
         dispatcher_batch_size = int(getattr(batch_executor, "target_batch_size", ASR_SEGMENT_BATCH_SIZE))
-        batch_size = max(
-            1,
-            min(
-                ASR_SEGMENT_BATCH_SIZE,
-                operational_batch_size,
-                hard_batch_size,
-                dispatcher_batch_size,
-            ),
-        )
+        if batch_executor is not None:
+            # Shared GPU dispatcher owns the VRAM-tiered target_batch_size
+            # (e.g. 8 on >=12 GB GPUs, 4 on <=8 GB GPUs).  Still honor an
+            # explicit lower limit if the manager overrides operational_batch_size
+            # below the default 4.
+            batch_limit = (
+                min(operational_batch_size, hard_batch_size, dispatcher_batch_size)
+                if operational_batch_size < ASR_SEGMENT_BATCH_SIZE
+                else min(hard_batch_size, dispatcher_batch_size)
+            )
+            batch_size = max(1, batch_limit)
+        else:
+            batch_size = max(
+                1,
+                min(
+                    ASR_SEGMENT_BATCH_SIZE,
+                    operational_batch_size,
+                    hard_batch_size,
+                ),
+            )
     uses_shared_gpu_dispatcher = task.asr_backend != "cloud" and batch_executor is not None
-    candidate_window_size = (
-        ASR_CUDA_CANDIDATE_WINDOW_SIZE
-        if uses_shared_gpu_dispatcher and batch_size > 1
-        else batch_size
-    )
+    if uses_shared_gpu_dispatcher and batch_size > 1:
+        dispatcher_window = getattr(batch_executor, "candidate_window_size", None)
+        if dispatcher_window is not None:
+            candidate_window_size = max(batch_size, int(dispatcher_window))
+        elif batch_size > ASR_SEGMENT_BATCH_SIZE:
+            candidate_window_size = max(batch_size, ASR_CUDA_HIGH_VRAM_CANDIDATE_WINDOW_SIZE)
+        else:
+            candidate_window_size = ASR_CUDA_CANDIDATE_WINDOW_SIZE
+    else:
+        candidate_window_size = batch_size
     LOGGER.info(
         "starting ASR transcription | job_id=%s | asr_backend=%s | asr_profile=%s | segment_count=%s | batch_size=%s | candidate_window_size=%s | language=%s | context_chars=%s | terms=%s",
         task.job_id,

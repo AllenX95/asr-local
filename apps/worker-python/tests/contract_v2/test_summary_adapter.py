@@ -1802,20 +1802,25 @@ Q: 创始人甲成宇负责项目。
         for rule in required_rules:
             self.assertIn(rule, SYSTEM_RULES)
 
-    def test_bundled_first_meeting_template_is_catalog_v13_without_diligence_or_action_sections(self) -> None:
+    def test_bundled_first_meeting_template_is_catalog_v14_without_risk_or_verification_sections(self) -> None:
         config_path = Path(__file__).resolve().parents[4] / "config" / "summary_templates.toml"
         with config_path.open("rb") as handle:
             catalog = tomllib.load(handle)
-        self.assertEqual(catalog["catalog_version"], 19)
+        self.assertEqual(catalog["catalog_version"], 20)
         first_meeting = next(item for item in catalog["templates"] if item["name"] == "首次交流模板")
-        self.assertEqual(first_meeting["version"], 13)
+        self.assertEqual(first_meeting["version"], 14)
         self.assertIn("## 一、公司概览", first_meeting["prompt"])
-        self.assertIn("## 十、待核实事项", first_meeting["prompt"])
+        self.assertIn("## 八、融资情况", first_meeting["prompt"])
+        self.assertNotIn("## 九、关键风险与不确定性", first_meeting["prompt"])
+        self.assertNotIn("## 十、待核实事项", first_meeting["prompt"])
         self.assertNotIn("## 十、待核实与后续尽调问题", first_meeting["prompt"])
         self.assertNotIn("## 十一、明确的后续行动", first_meeting["prompt"])
         self.assertNotIn("安排后续尽调", first_meeting["prompt"])
+        self.assertNotIn("并在第十节单列", first_meeting["prompt"])
+        self.assertNotIn("统一集中到第十节一次列明", first_meeting["prompt"])
+        self.assertIn("不单列“关键风险/项目风险”或“待核实/待确认事项”章节", first_meeting["prompt"])
+        self.assertIn("也不在文末额外附注待核实说明", first_meeting["prompt"])
         self.assertIn("公司自己的未来计划、目标、承诺及其实现条件", first_meeting["prompt"])
-        self.assertIn("不扩展成新的尽调问题或行动建议", first_meeting["prompt"])
         self.assertIn("后文严禁逐条重复“公司称/管理层表示/公司自述”", first_meeting["prompt"])
         self.assertIn("不能把投资人判断写成公司事实", first_meeting["prompt"])
         self.assertIn("将有实质价值的问答、澄清、否定性回答和限定条件归入对应章节", first_meeting["prompt"])
@@ -1830,7 +1835,6 @@ Q: 创始人甲成宇负责项目。
         self.assertIn("正文一至八节严禁反复用括号并列", first_meeting["prompt"])
         self.assertIn("不在正文句尾零散标注“待核实/待确认”", first_meeting["prompt"])
         self.assertIn("不得为了控制篇幅删除可能影响重要判断的", first_meeting["prompt"])
-        self.assertIn("仅集中汇总 **3—8 条**真正可能影响重要判断", first_meeting["prompt"])
         self.assertNotIn("口径不清或互相冲突时原样注明", first_meeting["prompt"])
         self.assertNotIn("不得为了控制篇幅删除风险、矛盾、数字口径或未正面回答之处", first_meeting["prompt"])
         self.assertNotIn("列出转写歧义、数字口径不清、前后矛盾、未正面回答、缺少证据的重要陈述", first_meeting["prompt"])
@@ -1845,12 +1849,12 @@ Q: 创始人甲成宇负责项目。
         config_path = Path(__file__).resolve().parents[4] / "config" / "summary_templates.toml"
         with config_path.open("rb") as handle:
             catalog = tomllib.load(handle)
-        self.assertEqual(catalog["catalog_version"], 19)
+        self.assertEqual(catalog["catalog_version"], 20)
         expected_versions = {
             "summary-template-team-interview": 16,
             "summary-template-customer-interview": 11,
             "summary-template-general": 11,
-            "summary-template-first-meeting": 13,
+            "summary-template-first-meeting": 14,
         }
         for system_rule in (
             "不存在无条件全局优先级",
@@ -1861,6 +1865,7 @@ Q: 创始人甲成宇负责项目。
             "中文数字口吃连读",
             "严禁仅凭读音相近套用高频大众品牌或跨行业熟词猜测",
             "不在正文句尾零散写“待核实/待确认”",
+            "若模板明确要求不单列待核实栏目，则不在文末额外增设待核实或补充说明章节",
             "挖空正文中的核心实体",
             "不得写成录音或转录稿已证实",
             "不把意向、推测或讨论改写为已发生事实",
@@ -2120,9 +2125,9 @@ Q: 创始人甲成宇负责项目。
 
         asyncio.run(scenario())
 
-    def test_real_v13_first_meeting_is_prompt_only_for_old_output_constraints(self) -> None:
+    def test_real_v14_first_meeting_is_prompt_only_for_old_output_constraints(self) -> None:
         template = bundled_first_meeting_template()
-        self.assertEqual(template["version"], 13)
+        self.assertEqual(template["version"], 14)
         transcript = "公司于2024年成立。创始人甲成宇负责项目，融资额为100万元。"
         reference = "创始人甲春雨负责项目。"
         draft = """# 纪要
