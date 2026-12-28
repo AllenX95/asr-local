@@ -191,7 +191,7 @@ class V2StdioServer:
         from app.models.manager import ModelManager
         from app.pipeline.segment_types import RuntimeKey
         from app.runtime.gpu_batch_scheduler import GpuBatchDispatcher, GpuExecutionGate
-        from app.workflow.runtime_plan import profile_hardware
+        from app.workflow.runtime_plan import profile_hardware, resolve_cuda_batch_profile
         from app.summary.openai_compatible import OpenAICompatibleSummaryGenerator
 
         dispatcher = None
@@ -211,6 +211,12 @@ class V2StdioServer:
                     dtype=dtype,
                     execution_gate=gate,
                 )
+                batch_profile = resolve_cuda_batch_profile(hardware)
+                hard_batch_size = min(
+                    batch_profile.hard_batch_size,
+                    int(shared_manager.local_asr_max_batch_size()),
+                )
+                target_batch_size = min(batch_profile.target_batch_size, hard_batch_size)
                 runtime_key = RuntimeKey(
                     model_name="qwen3_asr_1_7b",
                     model_path=str(shared_manager.qwen_path),
@@ -220,9 +226,20 @@ class V2StdioServer:
                 dispatcher = GpuBatchDispatcher(
                     shared_manager,
                     runtime_key,
-                    target_batch_size=shared_manager.local_asr_batch_size(),
-                    hard_batch_size=shared_manager.local_asr_max_batch_size(),
+                    target_batch_size=target_batch_size,
+                    hard_batch_size=hard_batch_size,
+                    candidate_window_size=batch_profile.candidate_window_size,
+                    max_total_audio_ms=batch_profile.max_total_audio_ms,
+                    max_duration_times_count_ms=batch_profile.max_duration_times_count_ms,
                     execution_gate=gate,
+                )
+                LOGGER.info(
+                    "configured shared CUDA ASR dispatcher | total_vram_mb=%s | target_batch_size=%s | hard_batch_size=%s | candidate_window_size=%s | budget_ms=%s",
+                    getattr(hardware, "total_vram_mb", None),
+                    target_batch_size,
+                    hard_batch_size,
+                    batch_profile.candidate_window_size,
+                    batch_profile.max_total_audio_ms,
                 )
                 self._gpu_execution_gate = gate
                 self._shared_cuda_manager = shared_manager

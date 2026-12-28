@@ -4,6 +4,7 @@
 
 ## 当前参考资料
 
+- [第三阶段性能优化 PRD（个人使用版）](./PRD_Performance_Optimization_Phase3_2026-12.md) 定义 Pyannote 单次 `forward_frames` 去重与显存分级 Qwen3-ASR `bs=8 / w=32 / 128s` 优化与验收标准。
 - [第二阶段性能优化 PRD（个人使用版）](./PRD_Performance_Optimization_Phase2_2026-12.md) 定义 GPU 组批实验、转录质量与响应验收，以及按需推进的后续优化。
 - [第一阶段性能优化与可靠性 PRD（个人使用版）](./PRD_Performance_Optimization_2026-12.md) 列出 5 项改动、长静音分段修复和日常验证方法。
 - [Electron 迁移实现报告](./Electron_Migration_Implementation_Report.md)：当前 Electron + Vue + Python Runtime 架构及迁移结果。
@@ -17,6 +18,7 @@
 
 ## 设计与验证记录
 
+- [第三阶段 Pyannote 单次前向与显存分级大批量验收记录](./benchmarks/2026-12-28-phase3-pyannote-and-batch8-validation.md) 记录 Pyannote 单次 BF16 去重与 Qwen3-ASR `bs=8 / w=32 / b=128s` 的真实 GPU 对照、15 条差异全量原音复听及打包版桌面端离线验收结果。
 - [第二阶段 CUDA 组批实测与验收记录](./benchmarks/2026-12-27-phase2-cuda-batching-validation.md) 记录方案 A/B/C 的真实 GPU 对照、桶首现顺序优化、全量差异原音复听及桌面端离线闭环验收结果。
 - [性能评审与优化建议](./benchmarks/2026-12-26-performance-review.md) 汇总音频、工作流、桌面端与 GPU 调度的性能实验、实施顺序和回归标准。
 - [性能评审复核与独立全栈审计](./benchmarks/2026-12-26-performance-review-audit.md) 对上述评审做逐项源码核查与优先级重校，并补充全栈遗漏项和三阶段路线图。

@@ -9,6 +9,9 @@ class RuntimePlanError(RuntimeError):
     code = "RESOURCE_EXHAUSTED"
 
 
+HIGH_VRAM_BATCH_THRESHOLD_MB = 11_500
+
+
 @dataclass(frozen=True, slots=True)
 class HardwareSnapshot:
     cpu_count: int
@@ -17,6 +20,17 @@ class HardwareSnapshot:
     free_memory_mb: int | None = None
     free_vram_mb: int | None = None
     bf16_supported: bool = False
+    total_vram_mb: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CudaBatchProfile:
+    target_batch_size: int
+    hard_batch_size: int
+    candidate_window_size: int
+    first_window_size: int
+    max_total_audio_ms: int
+    max_duration_times_count_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +64,7 @@ def profile_hardware(torch_module: Any | None = None) -> HardwareSnapshot:
     cuda_available = False
     cuda_name = None
     free_vram_mb = None
+    total_vram_mb = None
     bf16_supported = False
     if torch_module is not None:
         cuda_available = bool(torch_module.cuda.is_available())
@@ -57,11 +72,50 @@ def profile_hardware(torch_module: Any | None = None) -> HardwareSnapshot:
             cuda_name = str(torch_module.cuda.get_device_name(0))
             bf16_supported = bool(getattr(torch_module.cuda, "is_bf16_supported", lambda: False)())
             try:
-                free_bytes, _total_bytes = torch_module.cuda.mem_get_info(0)
+                free_bytes, total_bytes = torch_module.cuda.mem_get_info(0)
                 free_vram_mb = int(free_bytes / (1024 * 1024))
+                total_vram_mb = int(total_bytes / (1024 * 1024))
             except Exception:
                 free_vram_mb = None
-    return HardwareSnapshot(cpu_count=max(1, os.cpu_count() or 1), cuda_available=cuda_available, cuda_name=cuda_name, free_vram_mb=free_vram_mb, bf16_supported=bf16_supported)
+                total_vram_mb = None
+    return HardwareSnapshot(
+        cpu_count=max(1, os.cpu_count() or 1),
+        cuda_available=cuda_available,
+        cuda_name=cuda_name,
+        free_vram_mb=free_vram_mb,
+        bf16_supported=bf16_supported,
+        total_vram_mb=total_vram_mb,
+    )
+
+
+def resolve_cuda_batch_profile(hardware: Any) -> CudaBatchProfile:
+    """Resolve safe CUDA batching limits from total device VRAM.
+
+    GPUs with >= 12 GB total VRAM (>= 11,500 MiB reported by CUDA) comfortably
+    run Qwen3-ASR 1.7B at batch=8, window=32, and a 128s audio budget (~5.0 GiB
+    peak allocated).  Smaller or unknown-VRAM GPUs stay on the conservative
+    Phase 2 profile (batch=4, window=16, 120s budget).
+    """
+
+    cuda_available = bool(getattr(hardware, "cuda_available", False))
+    total_vram_mb = getattr(hardware, "total_vram_mb", None)
+    if cuda_available and isinstance(total_vram_mb, (int, float)) and total_vram_mb >= HIGH_VRAM_BATCH_THRESHOLD_MB:
+        return CudaBatchProfile(
+            target_batch_size=8,
+            hard_batch_size=8,
+            candidate_window_size=32,
+            first_window_size=4,
+            max_total_audio_ms=128_000,
+            max_duration_times_count_ms=128_000,
+        )
+    return CudaBatchProfile(
+        target_batch_size=4,
+        hard_batch_size=8,
+        candidate_window_size=16,
+        first_window_size=4,
+        max_total_audio_ms=120_000,
+        max_duration_times_count_ms=120_000,
+    )
 
 
 def resolve_runtime_plan(
